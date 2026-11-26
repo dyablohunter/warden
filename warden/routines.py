@@ -113,7 +113,10 @@ DEFAULT_ROUTINES: list[dict] = [
             _c("login_users", "awk -F: '$7 !~ /(nologin|false|sync|halt|shutdown)$/ {print $1, $3, $6, $7}' /etc/passwd"),
             _c("password_status", "passwd -S -a 2>/dev/null | awk '$2 != \"L\" {print $1, $2}'"),
             _c("sudoers", "grep -rhv -E '^[[:space:]]*(#|$)' /etc/sudoers /etc/sudoers.d/ 2>/dev/null"),
-            _c("authorized_keys", "find /root /home -maxdepth 3 -name authorized_keys -type f 2>/dev/null | xargs -r grep -H -o -E '[^ ]+ [^ ]+$'"),
+            # explicit paths, not `find … | xargs grep`: a command that prints file *contents* must
+            # name the files, so the credential guard can see what it is about to read
+            _c("authorized_keys", "grep -H -o -E '[^ ]+ [^ ]+$' /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 "
+                                  "/home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2 2>/dev/null || true"),
             _c("cron", "grep -hv -E '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* 2>/dev/null; ls /etc/cron.hourly /etc/cron.daily 2>/dev/null"),
             _c("enabled_units", "systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print $1}'"),
             _c("suid_sgid", "find / -xdev -perm /6000 -type f 2>/dev/null | sort", timeout=180),

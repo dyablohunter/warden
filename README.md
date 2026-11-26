@@ -151,6 +151,8 @@ Everything lives in `/etc/warden/warden.env`. See [`.env.example`](.env.example)
 LLM_PROVIDER=deepseek             # deepseek | openai | anthropic | gemini | mistral | groq | openrouter | ollama | custom
 DEEPSEEK_API_KEY=sk-...
 # LLM_MODEL=...  LLM_BASE_URL=...  LLM_FALLBACK_PROVIDER=ollama
+# The endpoint is pinned: the key only ever goes to that provider's own host, over verified
+# https, with redirects and HTTP(S)_PROXY ignored. Another endpoint needs LLM_PROVIDER=custom.
 
 WARDEN_AUTONOMY=observe           # observe | contain | full
 WARDEN_ALLOWLIST="203.0.113.7"    # your IPs: never banned

@@ -24,12 +24,45 @@ class ConfigTests(unittest.TestCase):
         s = make_settings(LLM_PROVIDER="openai", OPENAI_API_KEY="ok")
         self.assertIsNone(s.llm)
         self.assertIn("LLM_MODEL", s.llm_error)
-        s = make_settings(LLM_PROVIDER="custom", LLM_BASE_URL="http://x/v1/", LLM_MODEL="m")
-        self.assertEqual(s.llm.base_url, "http://x/v1")
+        s = make_settings(LLM_PROVIDER="custom", LLM_BASE_URL="https://x.example/v1/", LLM_MODEL="m")
+        self.assertEqual(s.llm.base_url, "https://x.example/v1")
+        self.assertEqual(s.llm.host, "x.example")
 
     def test_fallback(self):
         s = make_settings(LLM_FALLBACK_PROVIDER="ollama", LLM_FALLBACK_MODEL="llama")
         self.assertEqual(s.llm_fallback.provider, "ollama")
+        self.assertEqual(s.llm_fallback.host, "localhost")
+
+    def test_endpoint_is_pinned(self):
+        """The API key may only ever be sent to the provider's own host."""
+        s = make_settings(LLM_BASE_URL="https://evil.example/v1")
+        self.assertIsNone(s.llm)
+        self.assertIn("api.deepseek.com", s.llm_error)
+        # plain http is refused unless the host is loopback (a local Ollama/vLLM)
+        s = make_settings(LLM_PROVIDER="custom", LLM_BASE_URL="http://x.example/v1", LLM_MODEL="m")
+        self.assertIsNone(s.llm)
+        self.assertIn("https", s.llm_error)
+        s = make_settings(LLM_PROVIDER="custom", LLM_BASE_URL="http://127.0.0.1:8000/v1", LLM_MODEL="m")
+        self.assertEqual(s.llm.host, "127.0.0.1")
+        # credentials in the URL, and non-http schemes, are refused
+        for bad in ("https://user:pw@api.deepseek.com", "file:///etc/warden/warden.env", "https://api.deepseek.com#x"):
+            self.assertIsNone(make_settings(LLM_BASE_URL=bad).llm, bad)
+
+    def test_secrets_not_in_repr(self):
+        s = make_settings(SMTP_PASSWORD="hunter2", CLOUDFLARE_API_TOKEN="cftok")
+        blob = repr(s)
+        for secret in ("test-key", "hunter2", "cftok"):
+            self.assertNotIn(secret, blob)
+
+    def test_quoted_value_with_trailing_comment(self):
+        env = parse_env_file('WARDEN_ALLOWLIST="1.2.3.4 5.6.7.8" # office\nS=\'a b\'  # note\n')
+        self.assertEqual(env["WARDEN_ALLOWLIST"], "1.2.3.4 5.6.7.8")
+        self.assertEqual(env["S"], "a b")
+
+    def test_ban_base_never_exceeds_max(self):
+        s = make_settings()
+        apply_overrides(s, {"ban_base_minutes": "1440", "ban_max_minutes": "60"})
+        self.assertLessEqual(s.ban_base_minutes, s.ban_max_minutes)
 
     def test_bad_autonomy_is_safe(self):
         self.assertEqual(make_settings(WARDEN_AUTONOMY="yolo").autonomy, "observe")

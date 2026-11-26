@@ -24,7 +24,10 @@ class OpenAICompatProvider(Provider):
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMResponse:
         headers = {"Authorization": f"Bearer {self.cfg.api_key}"} if self.cfg.api_key else {}
-        data = post_json(self.cfg.base_url + "/chat/completions", headers, self.build_payload(messages, tools), self.cfg.timeout)
+        data = post_json(
+            self.cfg.base_url + "/chat/completions", headers, self.build_payload(messages, tools),
+            self.cfg.timeout, self.cfg.allowed_hosts,
+        )
         return self.parse_response(data)
 
     @staticmethod

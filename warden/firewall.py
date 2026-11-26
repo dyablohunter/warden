@@ -139,8 +139,18 @@ class Firewall:
             return False, self.last_error or "firewall not initialised"
         canon, ver = normalize_target(target)
         s = "ban4" if ver == 4 else "ban6"
-        util.run(["nft", "delete", "element", "inet", TABLE, s, "{", canon, "}"], timeout=10)
-        res = util.run(["nft", "add", "element", "inet", TABLE, s, "{", canon, "timeout", f"{max(60, int(seconds))}s", "}"], timeout=10)
+        expiry = f"{max(60, int(seconds))}s"
+        # one nft transaction: deleting and re-adding in two calls leaves the address unbanned
+        # in between, which is exactly when a re-ban happens — while it is attacking.
+        res = util.run(
+            ["nft", "-f", "-"], timeout=10,
+            input_text=f"delete element inet {TABLE} {s} {{ {canon} }}\n"
+                       f"add element inet {TABLE} {s} {{ {canon} timeout {expiry} }}\n",
+        )
+        if res.ok:
+            return True, ""
+        # the delete fails (and aborts the transaction) when the address is not banned yet
+        res = util.run(["nft", "add", "element", "inet", TABLE, s, "{", canon, "timeout", expiry, "}"], timeout=10)
         return res.ok, res.stderr.strip()[:300]
 
     def unban(self, target: str) -> tuple[bool, str]:
@@ -275,12 +285,21 @@ class BanManager:
             if prev and prev.get("edge_rule") and prev["active"]:
                 where = " + Cloudflare edge (existing rule)"
             else:
-                eok, rule = self.edge.block(canon, f"{reason[:200]} (expires in {minutes}m)")
-                if eok:
-                    self.db.x("UPDATE bans SET edge_rule=? WHERE ip=?", (rule, canon))
-                    where = " + Cloudflare edge"
+                stale = prev.get("edge_rule") if prev else None
+                if stale and not self.edge.unblock(stale)[0]:
+                    # An earlier ban's rule that expire_edge() could not delete. Keep pointing at
+                    # it instead of creating a second one: overwriting edge_rule below would
+                    # orphan this rule and leave the address blocked at Cloudflare for ever.
+                    log.warning("could not remove the previous Cloudflare rule for %s; keeping it", canon)
+                    self.db.x("UPDATE bans SET edge_rule=? WHERE ip=?", (stale, canon))
+                    where = " + Cloudflare edge (kept the earlier rule)"
                 else:
-                    where = f" (Cloudflare edge ban failed: {rule})"
+                    eok, rule = self.edge.block(canon, f"{reason[:200]} (expires in {minutes}m)")
+                    if eok:
+                        self.db.x("UPDATE bans SET edge_rule=? WHERE ip=?", (rule, canon))
+                        where = " + Cloudflare edge"
+                    else:
+                        where = f" (Cloudflare edge ban failed: {rule})"
         # routine sentinel bans are recorded as `info` (no LLM); attack waves are escalated by the sentinel itself
         self.db.add_event(source, "ban", severity, f"banned {canon} for {minutes}m{where} (offence #{count + 1}): {reason}", ip=canon)
         log.warning("BAN %s %dm%s (%s) %s", canon, minutes, where, source, reason)
@@ -293,12 +312,19 @@ class BanManager:
             return False, str(exc)
         ok, err = self.fw.unban(canon)
         prev = self.db.ban_get(canon)
+        edge_note = ""
         if prev and prev.get("edge_rule"):
-            self.edge.unblock(prev["edge_rule"])
-            self.db.x("UPDATE bans SET edge_rule=NULL WHERE ip=?", (canon,))
+            gone, why = self.edge.unblock(prev["edge_rule"])
+            if gone:
+                self.db.x("UPDATE bans SET edge_rule=NULL WHERE ip=?", (canon,))
+            else:
+                # keep the id so expire_edge() retries; clearing it would leave the IP blocked
+                # at Cloudflare for ever, with nothing left pointing at the rule
+                edge_note = f" (Cloudflare rule still in place: {why}; will retry)"
+                log.warning("Cloudflare unblock failed for %s: %s", canon, why)
         self.db.ban_deactivate(canon)
-        self.db.add_event(source, "unban", "low", f"unbanned {canon}: {reason}", ip=canon)
-        return True, f"unbanned {canon}" + ("" if ok else f" (firewall said: {err})")
+        self.db.add_event(source, "unban", "low", f"unbanned {canon}: {reason}{edge_note}", ip=canon)
+        return True, f"unbanned {canon}" + ("" if ok else f" (firewall said: {err})") + edge_note
 
     def expire_edge(self) -> int:
         """Cloudflare access rules don't expire on their own: remove the ones whose ban has ended."""

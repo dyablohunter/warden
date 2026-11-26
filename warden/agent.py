@@ -168,11 +168,17 @@ class Agent:
         except LLMError as exc:
             error = f"LLM error: {exc}"
             log.error("[%s] %s", task.name, error)
+        except Exception as exc:  # noqa: BLE001
+            # Anything else (a provider returning something unexpected, a bug in a tool) must still
+            # finish the run row and mark its events: otherwise the caller retries every 30s and
+            # pays for the whole run again, for ever.
+            error = f"{type(exc).__name__}: {exc}"
+            log.exception("[%s] run failed", task.name)
 
         if ctx.result is None:
             last_text = next((m.get("content") for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), "")
             ctx.result = {
-                "status": "error" if error and error.startswith("LLM") else "incomplete",
+                "status": "error" if error else "incomplete",
                 "severity": "medium" if ctx.changes else "info",
                 "title": f"{task.name}: run {'failed' if error else 'did not finish'}",
                 "summary": (error or f"Agent stopped without calling finish ({steps} steps).") + (f"\n\nLast message:\n{last_text[:2000]}" if last_text else ""),
@@ -195,7 +201,7 @@ class Agent:
             resp = self.llm.chat(messages + [{"role": "user", "content": CHECKPOINT_PROMPT}], tools)
             usage = resp.usage
             summary = (resp.content or "").strip()
-        except LLMError as exc:
+        except Exception as exc:  # noqa: BLE001 — fall back to the deterministic summary
             log.warning("checkpoint summary failed: %s", exc)
         if len(summary) < 40:
             summary = fallback_summary(messages)

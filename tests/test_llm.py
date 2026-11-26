@@ -49,6 +49,7 @@ class LLMTests(unittest.TestCase):
     def test_openai_payload(self):
         class Cfg:
             model, temperature, max_tokens, api_key, base_url, timeout = "m", 0.1, 100, "k", "u", 5
+            allowed_hosts = {"api.anthropic.com"}
 
         p = OpenAICompatProvider(Cfg())
         payload = p.build_payload([{"role": "user", "content": "x"}], [{"name": "t", "description": "d", "parameters": {"type": "object"}}])
@@ -67,10 +68,11 @@ class LLMTests(unittest.TestCase):
 
         class Cfg:
             model, temperature, max_tokens, api_key, base_url, timeout = "m", 0.1, 100, "k", "u", 5
+            allowed_hosts = {"api.anthropic.com"}
 
         import warden.llm.anthropic as mod
         orig = mod.post_json
-        mod.post_json = lambda url, h, payload, t: sent.setdefault("p", payload) and {"content": [], "usage": {}}
+        mod.post_json = lambda url, h, payload, t, hosts: sent.setdefault("p", payload) and {"content": [], "usage": {}}
         try:
             AnthropicProvider(Cfg()).chat(self.HISTORY, [{"name": "t", "description": "d", "parameters": {"type": "object"}}])
         finally:

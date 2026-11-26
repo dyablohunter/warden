@@ -70,7 +70,10 @@ fi
 chmod 600 "$CONF"
 
 # Protect the operator: allowlist the IP of the SSH session running this installer.
-ADMIN_IP="${SSH_CLIENT%% *}"
+# `:-` matters: sudo's env_reset drops SSH_CLIENT, and under `set -u` an unset variable would
+# abort the install here, after the config was written but before the unit was installed.
+SSH_CLIENT_VALUE="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+ADMIN_IP="${SSH_CLIENT_VALUE%% *}"
 if [[ -n "${ADMIN_IP}" ]] && ! grep -qE "^WARDEN_ALLOWLIST=.*${ADMIN_IP//./\\.}" "$CONF"; then
   if grep -qE '^WARDEN_ALLOWLIST=' "$CONF"; then
     sed -i -E "s|^WARDEN_ALLOWLIST=\"?([^\"]*)\"?$|WARDEN_ALLOWLIST=\"\1 ${ADMIN_IP}\"|" "$CONF"
@@ -87,6 +90,12 @@ cat > /usr/local/bin/warden <<'EOF'
 #!/bin/sh
 export WARDEN_ENV_FILE="${WARDEN_ENV_FILE:-/etc/warden/warden.env}"
 export PYTHONPATH=/opt/warden
+# With `-m`, python puts the current directory first on sys.path, so running `sudo warden status`
+# from a world-writable directory would import a planted warden/ package — or even a planted
+# argparse.py — as root. cd fixes the directory; PYTHONSAFEPATH removes it from sys.path entirely
+# (3.11+, ignored by older interpreters). -s already skips the user site directory.
+export PYTHONSAFEPATH=1
+cd /opt/warden || exit 1
 exec /usr/bin/python3 -s -m warden "$@"
 EOF
 chmod 0755 /usr/local/bin/warden

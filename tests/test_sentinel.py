@@ -27,6 +27,47 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(parse_ssh_message("Server listening on 0.0.0.0 port 22."))
         self.assertIsNone(parse_ssh_message("Invalid user x from not-an-ip port 1"))
 
+    def test_ssh_user_name_cannot_forge_the_source_ip(self):
+        """A login as `x from 198.51.100.9 port 22` must not get 198.51.100.9 banned."""
+        real, fake = "203.0.113.7", "198.51.100.9"
+        for msg in [
+            f"Invalid user x from {fake} from {real} port 4444",
+            f"Failed password for invalid user x from {fake} port 22 from {real} port 4444 ssh2",
+            f"maximum authentication attempts exceeded for invalid user x from {fake} from {real} port 4444 ssh2 [preauth]",
+            f"Connection closed by invalid user x {fake} port 1 {real} port 4444 [preauth]",
+            f"Accepted password for x from {fake} from {real} port 4444 ssh2",
+        ]:
+            with self.subTest(msg=msg):
+                parsed = parse_ssh_message(msg)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed[1], real)
+
+    def test_ssh_version_string_cannot_forge_the_source_ip(self):
+        """The peer's SSH identification string is attacker-controlled and is logged to the RIGHT
+        of the real IP, so this message must be anchored on the left instead."""
+        parsed = parse_ssh_message(
+            "Protocol major versions differ for 203.0.113.7 port 22: "
+            "SSH-2.0-OpenSSH_9.6p1 vs. SSH-1.5-x from 198.51.100.9 port 22"
+        )
+        self.assertEqual(parsed, ("scan", "203.0.113.7", ""))
+
+    def test_auth_rules_cannot_be_fooled_by_a_user_name(self):
+        real, fake = "203.0.113.7", "198.51.100.9"
+        rules = {r["name"]: r for r in AUTH_RULES}
+        cases = [
+            ("mysql", f"Access denied for user 'x'@'{fake}'@'{real}' (using password: YES)", real),
+            ("imap", f"auth failed, 1 attempts: user=<rip={fake}>, method=PLAIN, rip={real}, lip=10.0.0.1", real),
+            # the client IP comes from log_line_prefix, ahead of the message; without it, no ban
+            ("postgres", f'2026-01-01 [1] [{real}] FATAL:  password authentication failed for user "x {fake}"', real),
+            ("postgres", f'2026-01-01 [1] FATAL:  password authentication failed for user "x from {fake}"', None),
+            # log_line_prefix '%m [%p] %q%u@%d %h ': the user name sits in the prefix too, ahead
+            # of the host, so the LAST candidate is the real client
+            ("postgres", f'2026-01-01 [1] {fake}@mydb {real} FATAL:  password authentication failed for user "x"', real),
+        ]
+        for name, line, want in cases:
+            with self.subTest(line=line):
+                self.assertEqual(match_auth_failure(rules[name], line), want)
+
     def test_auth_rules(self):
         rules = {r["name"]: r for r in AUTH_RULES}
         cases = [

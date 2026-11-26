@@ -6,11 +6,34 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import os
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
+
+# The daemon's WorkingDirectory (systemd unit). Relative paths in a command resolve against it.
+DAEMON_CWD = "/opt/warden"
+
+
+def canonical_path(path: str, cwd: str = DAEMON_CWD) -> str:
+    """Absolute, normalised POSIX path — always posixpath, so the result is the same on any OS.
+
+    This is what the read/write guards match against: '//etc/shadow', '/etc/./shadow' and
+    '../../etc/shadow' all collapse to '/etc/shadow' so none of them can slip past a '^/etc/...'
+    pattern. Symlinks are resolved separately by the callers that touch a real filesystem.
+    """
+    p = (path or "").strip()
+    if not p:
+        return ""
+    if not posixpath.isabs(p):
+        if os.path.isabs(p):  # a native absolute path; off Linux only, i.e. in the tests
+            return os.path.normpath(p)
+        p = posixpath.join(cwd, p)
+    p = posixpath.normpath(p)
+    return "/" + p.lstrip("/")  # normpath keeps a leading '//'
 
 
 @dataclass
@@ -76,7 +99,93 @@ _SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
 
 _DENY_RE = [(re.compile(p), r) for p, r in DENY]
 _IP_RE = re.compile(r"(?<![\w.:])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w.])|(?<![\w:])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?:/\d{1,3})?(?![\w:])")
-_BLOCK_WORDS = re.compile(r"\b(?:deny|drop|reject|block|ban|blackhole|unreachable|prohibit)\b", re.I)
+_BLOCK_WORDS = re.compile(r"\b(?:deny|drop|reject|block|ban[46]?|blackhole|unreachable|prohibit|add\s+element)\b", re.I)
+
+
+_CRITICAL_UNITS = {
+    "ssh", "sshd", "ssh.service", "sshd.service", "ssh.socket", "warden", "warden.service",
+    "systemd-journald", "systemd-journald.service", "systemd-journald.socket", "dbus", "dbus.service", "dbus.socket",
+}
+_SYSTEMCTL_WRITE = {
+    "stop", "disable", "mask", "kill", "edit", "set-property", "set-environment", "unset-environment",
+    "link", "revert", "freeze", "clean",
+}
+# shell redirections into any of these change the system's or Warden's own configuration
+_PROTECTED_WRITE = (
+    "/proc/sysrq-trigger", "/etc/warden/", "/opt/warden/", "/etc/passwd", "/etc/shadow", "/etc/gshadow",
+    "/etc/group", "/etc/sudoers", "/etc/systemd/system/warden.service",
+)
+_SYS_DIR_SET = {
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/opt",
+    "/proc", "/root", "/sbin", "/srv", "/sys", "/usr", "/var",
+}
+
+
+def _token_deny(cmd: str) -> str | None:
+    """Structural checks on the parsed command. Quoting, flag order and wrappers cannot hide these,
+    which the regex denylist alone could not say (`rm -rf "/"`, `systemctl stop "ssh"`, `kill -s INT 1`)."""
+    segs = _segments(cmd)
+    if segs is None:
+        return None  # unparsable: the regex denylist still applies
+    dynamic = _reads_runtime_paths(segs)
+    if dynamic:
+        return dynamic
+    # With $(…), `…` or $VAR the real arguments are only known at run time, so a secret path
+    # mentioned anywhere in the command (`f=/etc/shadow; cat $f`) has to count against every segment.
+    if re.search(r"\$[({A-Za-z_]|`", cmd):
+        # strip the substitution punctuation itself: `cat `echo /etc/shadow`` tokenises the path
+        # as "/etc/shadow`", which would not match any rule
+        every = [_unquote(t).strip("`$()") for seg in segs for t in seg]
+        hidden = names_secret("", every)
+        if hidden:
+            return f"reading {hidden} (credentials/private keys must never be sent to the LLM)"
+    for raw in segs:
+        for target in _redirect_targets(raw):
+            p = canonical_path(target)
+            if any(p == w.rstrip("/") or p.startswith(w) for w in _PROTECTED_WRITE):
+                return f"writing {target} would change the system's or Warden's own configuration"
+        for i, t in enumerate(raw):
+            if posixpath.basename(_unquote(t)) == "env" and any(
+                _unquote(x).startswith(("-S", "--split-string")) for x in raw[i + 1:]
+            ):
+                return "env -S hides the real command"
+        seg = list(raw)
+        while seg and posixpath.basename(_unquote(seg[0])) in _EXEC_WRAPPERS:
+            seg = seg[1:]
+        toks = _strip_wrappers(seg)
+        if not toks:
+            continue
+        binary = posixpath.basename(_unquote(toks[0]))
+        args = [_unquote(t) for t in toks[1:]]
+        positional = [a for a in args if not a.startswith("-")]
+        if binary in ("rm", "shred", "dd") and (_recursive(args) or binary != "rm"):
+            if any(canonical_path(a) in _SYS_DIR_SET for a in positional):
+                return "recursive delete of a system directory"
+            if any("$" in a for a in positional):
+                # `X=/; rm -rf $X` — the target is only known at run time, so it cannot be cleared
+                return f"the target of '{binary}' is built from a variable and cannot be checked"
+        secret = names_secret(binary, args)
+        if secret:
+            return f"reading {secret} (credentials/private keys must never be sent to the LLM)"
+        if binary == "systemctl" and positional:
+            units = [u for u in positional[1:] if u in _CRITICAL_UNITS or u.rsplit(".", 1)[0] in _CRITICAL_UNITS]
+            if positional[0] in _SYSTEMCTL_WRITE and units:
+                return "stopping or reconfiguring SSH, journald, dbus or Warden itself"
+            # restarting sshd after a config change is legitimate; restarting Warden is not
+            if positional[0] in ("restart", "try-restart", "reload-or-restart", "force-reload") and any(
+                u.rsplit(".", 1)[0] == "warden" for u in units
+            ):
+                return "restarting Warden itself (it would abandon the run in progress)"
+        if binary == "kill" and "1" in positional:
+            return "killing PID 1"
+        if binary == "nft" and positional and "warden" in positional:
+            # `delete element … ban4 { ip }` is an unban — de-escalating, so allowed. Flushing a
+            # set, or deleting the table/chain/rule, wipes the protection and is not.
+            if positional[0] in ("flush", "destroy") or (
+                positional[0] == "delete" and len(positional) > 1 and positional[1] != "element"
+            ):
+                return "removing Warden's own firewall rules"
+    return None
 
 
 def check_command(cmd: str, allow_reboot: bool = False, protected=None) -> Verdict:
@@ -88,6 +197,9 @@ def check_command(cmd: str, allow_reboot: bool = False, protected=None) -> Verdi
     for rx, reason in _DENY_RE:
         if rx.search(cmd):
             return Verdict(False, reason)
+    structural = _token_deny(cmd)
+    if structural:
+        return Verdict(False, structural)
     if not allow_reboot and _is_reboot(cmd):
         return Verdict(False, "reboot/shutdown is disabled (WARDEN_ALLOW_REBOOT=false); recommend it to the operator instead")
     if protected and _BLOCK_WORDS.search(cmd):
@@ -158,7 +270,8 @@ _ANY_ARG_DENY = {
     "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"),
     "sysctl": ("-w", "--write", "-p", "--load", "--system"),
     "dmesg": ("-C", "-c", "--clear", "--read-clear", "-n", "--console-level", "-D", "-E", "--console-off", "--console-on"),
-    "ip": ("add", "del", "delete", "set", "flush", "change", "replace", "append", "prepend", "exec", "save", "restore"),
+    "ip": ("add", "del", "delete", "set", "flush", "change", "replace", "append", "prepend", "exec", "save", "restore",
+           "-b", "-batch", "--batch", "-force"),
     "iptables": ("-A", "-I", "-D", "-F", "-X", "-P", "-N", "-R", "-Z", "-E", "--append", "--insert", "--delete", "--flush",
                  "--policy", "--new-chain", "--replace", "--zero", "--delete-chain", "--rename-chain"),
     "smartctl": ("-s", "-t", "--test", "--set", "-o", "-S", "-X", "--abort"),
@@ -169,7 +282,10 @@ _ANY_ARG_DENY = {
     "rkhunter": ("--update", "--propupd", "--versioncheck"),
     "openssl": ("-out", "genrsa", "genpkey", "req"),
     "hostname": ("-F", "--file", "-b"),
-    "docker": ("rm", "rmi", "kill", "stop", "restart", "exec", "run", "up", "down", "prune", "pull", "push", "create", "start", "pause", "update", "cp"),
+    "docker": ("rm", "rmi", "kill", "stop", "restart", "exec", "run", "up", "down", "prune", "pull", "push", "create",
+               "start", "pause", "unpause", "update", "cp", "build", "buildx", "connect", "disconnect", "scale",
+               "commit", "save", "load", "import", "export", "tag", "login", "logout", "attach", "rename", "swarm",
+               "deploy", "init", "apply", "wait"),
     "lynis": ("update", "upload", "--upload", "configure"),
     "apt-get": ("clean", "autoclean", "update", "source", "download"),  # others need -s (see _REQUIRES_ANY)
     "xargs": (),
@@ -193,7 +309,25 @@ _REQUIRES_ANY = {
 }
 _WRAPPERS = {"sudo", "nice", "ionice", "env", "timeout", "command"}
 _SEP_TOKENS = {"|", "||", "&&", ";", "&", "(", ")", ";;", "|&"}
-_SAFE_XARGS_TARGETS = {"ls", "stat", "sha256sum", "md5sum", "file", "grep", "cat", "head", "tail", "wc", "dpkg", "readlink", "getcap", "lsattr", "du", "basename", "echo"}
+# No content readers here: xargs gets its paths on stdin, where no guard can see them (see
+# _reads_runtime_paths). Only consumers that report metadata about a file are safe.
+_SAFE_XARGS_TARGETS = {"ls", "stat", "sha256sum", "md5sum", "sha1sum", "sha512sum", "file", "wc", "dpkg",
+                       "readlink", "realpath", "getcap", "lsattr", "du", "basename", "dirname", "echo"}
+# xargs options that consume the next argument — without this the value looks like the target command
+_XARGS_VALUE_OPTS = {"-I", "-i", "-E", "-e", "-n", "-L", "-l", "-P", "-s", "-d", "-a",
+                     "--replace", "--eof", "--max-args", "--max-lines", "--max-procs", "--max-chars",
+                     "--delimiter", "--arg-file", "--process-slot-var"}
+
+
+def _xargs_target(args: list[str]) -> str:
+    """The command xargs would actually run, skipping options and their values."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("-"):
+            return a
+        i += 2 if a in _XARGS_VALUE_OPTS else 1
+    return ""
 
 
 def _unquote(tok: str) -> str:
@@ -231,15 +365,25 @@ def _is_reboot(cmd: str, depth: int = 0) -> bool:
     if segs is None:  # unparsable: be conservative
         return re.search(r"(?<![\w.-])(?:shutdown|poweroff|halt|reboot)(?![\w.-])", cmd) is not None
     for seg in segs:
+        while seg and posixpath.basename(_unquote(seg[0])) in _EXEC_WRAPPERS:
+            seg = seg[1:]
         toks = _strip_wrappers(seg)
         if not toks:
             continue
-        binary = os.path.basename(_unquote(toks[0]))
+        binary = posixpath.basename(_unquote(toks[0]))
         args = [_unquote(t) for t in toks[1:]]
         if binary in REBOOT_BINS:
             return True
-        if binary == "systemctl" and any(a in REBOOT_SYSTEMCTL for a in args):
-            return True
+        if binary == "systemctl":
+            verbs = [a for a in args if not a.startswith("-")]
+            # `systemctl reboot`, and `systemctl start|isolate reboot.target`. Only the verb and
+            # its units count: `systemctl status emergency.target` is a read, not a reboot.
+            if verbs and verbs[0] in REBOOT_SYSTEMCTL:
+                return True
+            if verbs and verbs[0] in ("start", "isolate", "switch-root", "default") and any(
+                a.rsplit(".", 1)[0] in REBOOT_SYSTEMCTL for a in verbs[1:]
+            ):
+                return True
         if binary in ("init", "telinit") and any(a in ("0", "6") for a in args):
             return True
         if binary in _SHELLS and "-c" in args and depth < 3:
@@ -249,15 +393,17 @@ def _is_reboot(cmd: str, depth: int = 0) -> bool:
     return False
 
 
-def _strip_wrappers(seg: list[str]) -> list[str]:
+def _strip_wrappers(seg: list[str], assignments: list[str] | None = None) -> list[str]:
     toks = [t for t in seg if t]
     # strip env assignments and wrappers
     while toks:
         head = _unquote(toks[0])
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", head):
+            if assignments is not None:
+                assignments.append(head)
             toks = toks[1:]
             continue
-        base = os.path.basename(head)
+        base = posixpath.basename(head)
         if base in _WRAPPERS and len(toks) > 1:
             toks = toks[1:]
             if base == "timeout":
@@ -273,14 +419,202 @@ def _strip_wrappers(seg: list[str]) -> list[str]:
     return toks
 
 
+# ── secret paths named on a command line ───────────────────────────────────
+# Commands that only report a file's existence, name or size may mention a secret path; anything
+# that could read or copy its contents may not, whatever the autonomy mode.
+_METADATA_BINS = {
+    "ls", "dir", "stat", "file", "namei", "readlink", "realpath", "basename", "dirname", "find",
+    "test", "[", "getfacl", "lsattr", "getcap", "du", "df", "tree", "which", "whereis", "type",
+    "command", "echo", "printf", "wc", "sha256sum", "sha512sum", "md5sum", "b2sum", "sha1sum", "cksum",
+    "chmod", "chown", "chgrp",  # change a secret's permissions without revealing its contents
+}
+_EXEC_WRAPPERS = {"exec", "nohup", "setsid", "stdbuf", "eval"}
+# concrete files used to test whether a '*' / '?' pattern could name a secret
+_SECRET_LITERALS = (
+    "/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/warden/warden.env", "/root/.pgpass",
+    "/root/.my.cnf", "/root/.netrc", "/root/.aws/credentials", "/root/.ssh/id_rsa", "/root/.ssh/id_ed25519",
+    "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ed25519_key", "/etc/ssl/private/server.key",
+)
+# environment assignments that cannot change what a binary does
+_SAFE_ASSIGNMENTS = re.compile(r"^(?:LC_[A-Z_]+|LANG|LANGUAGE|TZ|COLUMNS|LINES|TERM|NO_COLOR|GREP_COLORS|POSIXLY_CORRECT)=")
+_SYSTEM_BIN_DIRS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/usr/local/sbin/", "/snap/bin/")
+
+
+def _deglob(tok: str) -> list[str]:
+    """Literal forms the shell could expand a token into — enough to see through `/etc/shado[w]`,
+    `/etc/warden/*` and `/etc/{shadow,}`. `util.run` uses bash, so brace expansion applies too."""
+    out = [tok]
+    # brace alternatives first: /etc/{shadow,} -> /etc/shadow, /etc/
+    for _ in range(3):
+        grown = []
+        for t in out:
+            m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
+            if m:
+                grown += [t[: m.start()] + alt + t[m.end():] for alt in m.group(1).split(",")[:8]]
+        if not grown:
+            break
+        out += grown
+    for t in list(out):
+        if "[" in t:
+            out.append(re.sub(r"\[!?\^?([^]]*)\]", lambda m: (m.group(1) or "")[:1], t))
+        if "*" in t or "?" in t:
+            out.append(re.split(r"[*?]", t)[0])  # the directory the wildcard sits in
+    return [t for t in out if t][:64]
+
+
+def _recursive(args: list[str]) -> bool:
+    return any(a == "--recursive" or re.match(r"^-[A-Za-z]*[rR][A-Za-z]*$", a) for a in args)
+
+
+def names_secret(binary: str, args: list[str]) -> str | None:
+    """-> the argument naming a secret path, or None. Path-based, so it sees through any verb."""
+    if binary in _METADATA_BINS:
+        return None
+    recursive = _recursive(args)
+    for a in args:
+        if not a or "://" in a:  # a URL is not a local path (https://…/nginx_signing.key)
+            continue
+        # A path can hide inside an option value or an assignment: curl -d@/root/.pgpass,
+        # --file=/etc/shadow, f=/etc/shadow. A plain flag that holds no path names nothing.
+        embedded = re.search(r"[@=](\.{0,2}/\S+)", a)
+        if a.startswith("-") and not embedded:
+            continue
+        for piece in ([a] if not a.startswith("-") else []) + ([embedded.group(1)] if embedded else []):
+            if ("*" in piece or "?" in piece) and any(
+                fnmatch.fnmatchcase(lit, canonical_path(piece)) for lit in _SECRET_LITERALS
+            ):
+                return a
+            for cand in _deglob(piece):
+                p = canonical_path(cand)
+                if not p or p.startswith(_READABLE_EXCEPTIONS):
+                    continue
+                if is_secret_path(p):
+                    return a
+                here = p.rstrip("/") + "/"
+                if any(here.startswith(d) for d in _SECRET_DIRS):
+                    return a
+                if recursive and any(d.startswith(here) for d in _SECRET_DIRS):
+                    return a
+    return None
+
+
+def _sed_scripts(args: list[str]) -> list[str]:
+    """Every sed script on the command line, in all the spellings of -e."""
+    out, expect = [], False
+    for a in args:
+        if expect:
+            out.append(a)
+            expect = False
+            continue
+        if a in ("-e", "--expression") or re.match(r"^-[a-zA-Z]*e$", a):
+            expect = True
+        elif a.startswith("--expression="):
+            out.append(a.split("=", 1)[1])
+        elif re.match(r"^-[a-zA-Z]*e.", a):
+            out.append(re.sub(r"^-[a-zA-Z]*e", "", a))
+    if not out:
+        out = [a for a in args if not a.startswith("-")][:1]
+    return out
+
+
+def _sed_commands(sc: str) -> str:
+    """The sed script with /addresses/ and s///, y/// text removed, leaving the command letters."""
+    out: list[str] = []
+    i, n = 0, len(sc)
+    while i < n:
+        c = sc[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "/":  # /regex/ address
+            i += 1
+            while i < n and sc[i] != "/":
+                i += 2 if sc[i] == "\\" else 1
+            i += 1
+            continue
+        if c in "sy" and i + 1 < n and not sc[i + 1].isalnum() and sc[i + 1] not in " \t;}\\":
+            delim, fields = sc[i + 1], 0
+            i += 2
+            while i < n and fields < 2:
+                if sc[i] == "\\":
+                    i += 2
+                    continue
+                if sc[i] == delim:
+                    fields += 1
+                i += 1
+            out.append(c)
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+# Binaries that print, copy or transmit a file's *contents*. `names_secret` can only police paths
+# that appear as arguments, so these must never be handed path names chosen at run time.
+_CONTENT_READERS = {
+    "cat", "tac", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "zgrep", "zcat", "bzcat",
+    "xzcat", "zless", "strings", "od", "xxd", "hexdump", "base64", "cut", "sort", "uniq", "nl", "rev",
+    "paste", "join", "fold", "fmt", "expand", "column", "awk", "gawk", "mawk", "sed", "jq", "tee",
+    "cp", "scp", "rsync", "curl", "wget", "dd", "python", "python3", "perl", "ruby", "php", "node",
+    "nc", "ncat", "socat", "mail", "sendmail", "tar", "zip", "gzip", "install", "diff", "cmp", "comm",
+}
+_FIND_EXEC = ("-exec", "-execdir", "-ok", "-okdir")
+
+
+def _reads_runtime_paths(segs: list[list[str]]) -> str | None:
+    """`find /etc/warden -type f | xargs cat` and `find … -exec cat {} +` name no secret in any
+    argument, yet read whatever the search turned up. Only consumers that cannot reveal a file's
+    contents may be handed path names that way."""
+    for raw in segs:
+        toks = _strip_wrappers(list(raw))
+        if not toks:
+            continue
+        binary = posixpath.basename(_unquote(toks[0]))
+        args = [_unquote(t) for t in toks[1:]]
+        target = ""
+        if binary == "xargs":
+            target = posixpath.basename(_xargs_target(args))
+        elif binary == "find":
+            for i, a in enumerate(args):
+                if a in _FIND_EXEC and i + 1 < len(args):
+                    target = posixpath.basename(args[i + 1])
+                    break
+        if target and target in _CONTENT_READERS:
+            return (f"'{binary} … {target}' would read files chosen at run time, whose paths cannot "
+                    f"be checked against the credential list; name the files explicitly instead")
+    return None
+
+
+def _redirect_targets(seg: list[str]) -> list[str]:
+    """Files a segment redirects output into. `2>&1` and friends duplicate a descriptor, not a file."""
+    out = []
+    for i, t in enumerate(seg):
+        if not (set(t) <= set("<>&0123456789") and ">" in t) or i + 1 >= len(seg):
+            continue
+        nxt = _unquote(seg[i + 1])
+        if nxt and not nxt.startswith("&") and not nxt.isdigit():
+            out.append(nxt)
+    return out
+
+
 def _segment_ok(seg: list[str]) -> tuple[bool, str]:
-    toks = _strip_wrappers(seg)
+    assigns: list[str] = []
+    toks = _strip_wrappers(seg, assigns)
+    for a in assigns:
+        if not _SAFE_ASSIGNMENTS.match(a):
+            return False, f"environment assignment '{a.split('=')[0]}=' can change what the command does"
     if not toks:
         return True, ""
-    binary = os.path.basename(_unquote(toks[0]))
+    head = _unquote(toks[0])
+    binary = posixpath.basename(head)
     args = [_unquote(t) for t in toks[1:]]
+    if "/" in head and not head.startswith(_SYSTEM_BIN_DIRS):
+        return False, f"'{head}' is not a binary from a system directory"
     if binary not in READ_ONLY_BINS:
         return False, f"'{binary}' is not on the read-only list"
+    secret = names_secret(binary, args)
+    if secret:
+        return False, f"'{secret}' is a credential/private-key path and must never be read"
     if binary in _FIRST_ARG_ONLY:
         positional = [a for a in args if not a.startswith("-")] if binary not in ("dpkg", "crontab", "passwd", "chage", "conntrack", "update-alternatives", "visudo", "mdadm") else args[:1]
         if binary == "systemctl" and not positional:
@@ -305,22 +639,33 @@ def _segment_ok(seg: list[str]) -> tuple[bool, str]:
         prog = " ".join(args)
         if re.search(r"system\s*\(|>\s*\"|>>|\|\s*\"|\|&|getline\s*<|fflush\s*\(\s*\"", prog):
             return False, "awk program performs I/O or runs commands"
+        # `"cmd" | getline`, `print … > file`, and ENVIRON leak or run things
+        if re.search(r"\|\s*&?\s*getline|\b(?:print|printf)\b[^;}\n]*>|\bclose\s*\(|\bENVIRON\b", prog):
+            return False, "awk program performs I/O or runs commands"
     if binary == "sed":
-        scripts = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-e", "--expression")]
-        if not scripts:
-            scripts = [a for a in args if not a.startswith("-")][:1]
-        for sc in scripts:
-            if re.search(r"(?:^|[;{}\s\d$/])[wWe](?:\s|$)", sc) or re.search(r"s(.).*?\1.*?\1[gpiImM0-9]*[we]", sc):
+        for sc in _sed_scripts(args):
+            # w/W write a file, r/R read one, e executes a shell command. Strip the addresses and
+            # the s///,y/// text first so a `/error/p` regex cannot be mistaken for a command.
+            if re.search(r"[wWeRr]", _sed_commands(sc)):
                 return False, "sed script writes files or executes"
         if any(a in ("-f", "--file") or a.startswith("--file=") for a in args):
             return False, "sed -f scripts are not allowed in read-only mode"
     if binary == "hostname" and any(not a.startswith("-") for a in args):
         return False, "hostname <name> changes the hostname"
-    if binary == "sysctl" and any("=" in a for a in args):
-        return False, "sysctl key=value modifies the kernel"
+    if binary == "sysctl" and (any("=" in a for a in args) or any(a.startswith(("-p", "--load", "-f", "--system")) for a in args)):
+        return False, "sysctl writes or loads settings"
+    if binary == "dmesg" and any(re.match(r"^-[a-zA-Z]*[CcDEn]", a) for a in args):
+        return False, "dmesg clears or reconfigures the kernel log"
+    if binary == "ss" and any(re.match(r"^-[a-zA-Z]*K", a) or a == "--kill" for a in args):
+        return False, "ss -K closes live sockets"
+    if binary == "curl" and any(
+        re.match(r"^-[a-zA-Z]*[oOTdFXKcDJ]", a) or a.startswith(("--libcurl", "--trace", "--etag-save", "--create-dirs", "--remote-header-name", "--dump-header"))
+        for a in args
+    ):
+        return False, "this curl invocation writes a file or sends a body"
     if binary == "xargs":
-        rest = [a for a in args if not a.startswith("-")]
-        if not rest or os.path.basename(rest[0]) not in _SAFE_XARGS_TARGETS:
+        rest = _xargs_target(args)
+        if not rest or posixpath.basename(rest) not in _SAFE_XARGS_TARGETS:
             return False, "xargs only allowed with simple read-only targets"
     if binary == "top" and "-b" not in args and not any(a.startswith("-b") for a in args):
         return False, "top requires -b (batch mode)"
@@ -342,6 +687,13 @@ def is_read_only(cmd: str) -> Verdict:
     toks = _tokens(cmd)
     if toks is None:
         return Verdict(False, "could not parse command (unbalanced quotes?)")
+    for t in toks:
+        # `f=/etc/shad; cat ${f}ow` must not hide a path from the secret check. Single-quoted text
+        # is literal to the shell, so awk/sed programs using $1 are unaffected.
+        if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+            continue
+        if re.search(r"\$[A-Za-z_{(]", t):
+            return Verdict(False, "variable expansion is not allowed in read-only mode")
     segments: list[list[str]] = [[]]
     i = 0
     while i < len(toks):
@@ -374,15 +726,26 @@ def is_read_only(cmd: str) -> Verdict:
 
 # ── file policy ────────────────────────────────────────────────────────────
 _SECRET_PATHS = [
-    r"warden\.env$", r"^/etc/g?shadow-?$", r"^/etc/ssh/ssh_host_\w+_key$", r"/id_(?:rsa|ed25519|ecdsa|dsa)$",
+    r"^/etc/warden/", r"warden\.env$", r"^/etc/g?shadow-?$", r"^/etc/ssh/ssh_host_\w+_key$", r"/id_(?:rsa|ed25519|ecdsa|dsa)$",
     r"^/etc/letsencrypt/(?:live|archive)/.*privkey\d*\.pem$", r"^/etc/ssl/private/", r"\.key$", r"^/root/\.gnupg/",
-    r"/\.aws/credentials$", r"/\.docker/config\.json$", r"^/var/lib/warden/",
+    r"/\.aws/credentials$", r"/\.docker/config\.json$", r"^/var/lib/warden/", r"^/proc/\d+/environ$",
     r"(?:^|/)\.env(?:\.(?!example$|sample$|template$|dist$)[\w-]+)?$", r"/\.pgpass$", r"/\.my\.cnf$", r"/\.netrc$",
+    r"/\.gnupg/", r"/\.ssh/id_\w+$", r"/\.subversion/auth/", r"/credentials\.json$",
 ]
+# Directories whose *contents* are secret: naming one (or recursing into an ancestor of one) with a
+# command that reads file contents is refused outright. Let's Encrypt's live/archive are NOT here:
+# only privkey*.pem in them is secret (_SECRET_PATHS covers it) and the agent has to be able to
+# read cert.pem/fullchain.pem to check expiry.
+_SECRET_DIRS = ("/etc/warden/", "/etc/ssl/private/", "/root/.gnupg/", "/var/lib/warden/")
+# Readable despite matching a rule above: the agent's own notes, and public package-signing keys
+# (which end in .key but are not credentials).
+_READABLE_EXCEPTIONS = (
+    "/var/lib/warden/notes/", "/etc/apt/keyrings/", "/usr/share/keyrings/", "/etc/apt/trusted.gpg.d/",
+)
 _NO_WRITE = [
     r"^/proc/", r"^/sys/", r"^/dev/", r"^/boot/", r"^/etc/g?shadow-?$", r"^/etc/passwd-?$", r"^/etc/group-?$",
-    r"warden\.env$", r"^/opt/warden/", r"^/var/lib/warden/(?!notes/)", r"^/etc/systemd/system/warden\.service",
-    r"^/usr/(?:bin|sbin|lib)/", r"^/(?:bin|sbin|lib|lib64)/",
+    r"warden\.env$", r"^/etc/warden(?:/|$)", r"^/opt/warden/", r"^/var/lib/warden/(?!notes/)",
+    r"^/etc/systemd/system/warden\.service", r"^/usr/(?:bin|sbin|lib)/", r"^/(?:bin|sbin|lib|lib64)/",
 ]
 VALIDATORS: list[tuple[str, str]] = [
     (r"^/etc/ssh/sshd_config(?:\.d/.+)?$", "sshd -t"),
@@ -399,14 +762,17 @@ VALIDATORS: list[tuple[str, str]] = [
 
 
 def is_secret_path(path: str) -> bool:
-    p = os.path.normpath(path)
-    return any(re.search(rx, p) for rx in _SECRET_PATHS)
+    p = canonical_path(path)
+    if not p or p.startswith(_READABLE_EXCEPTIONS):
+        return False
+    return any(re.search(rx, p) for rx in _SECRET_PATHS) or p.rstrip("/") + "/" in _SECRET_DIRS
 
 
 def write_denied(path: str) -> str | None:
-    p = os.path.normpath(path)
-    if not os.path.isabs(p):
+    raw = (path or "").strip()
+    if not (posixpath.isabs(raw) or os.path.isabs(raw)):
         return "path must be absolute"
+    p = canonical_path(path)
     for rx in _NO_WRITE:
         if re.search(rx, p):
             return f"writing {p} is not permitted (use the proper tool, e.g. usermod/chpasswd, or ask the operator)"
@@ -414,7 +780,7 @@ def write_denied(path: str) -> str | None:
 
 
 def validator_for(path: str) -> str | None:
-    p = os.path.normpath(path)
+    p = canonical_path(path)
     for rx, cmd in VALIDATORS:
         if re.search(rx, p):
             return cmd

@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import posixpath
 import re
 import socket
+import stat
 import threading
 import time
 from collections import deque
@@ -154,23 +156,44 @@ def validate(t: dict) -> tuple[dict | None, str | None]:
             spec["port"] = int(spec["port"])
         except (KeyError, TypeError, ValueError):
             return None, "spec.port is required"
+        if not 1 <= spec["port"] <= 65535:
+            return None, "spec.port must be 1-65535"
         spec.setdefault("host", "127.0.0.1")
+        if not re.match(r"^[\w.:-]{1,253}$", str(spec["host"])):
+            return None, "spec.host has invalid characters"
         spec["timeout"] = max(1, min(30, int(spec.get("timeout", 5))))
     elif kind == "file":
-        if not os.path.isabs(str(spec.get("path", ""))):
+        # posixpath, not os.path: these are Linux paths, whatever OS the tests run on
+        p = str(spec.get("path", ""))
+        if posixpath.isabs(p):
+            spec["path"] = posixpath.normpath(p)
+        elif not os.path.isabs(p):  # tolerate a native absolute path so tests work off-Linux
             return None, "spec.path must be absolute"
     out["spec"] = spec
     return out, None
 
 
 # ── evaluation ─────────────────────────────────────────────────────────────
+MAX_DIGEST_BYTES = 16 * 1024 * 1024
+
+
 def _file_digest(path: str) -> str:
+    """Hash a watched file. Only ever a regular file, and never more than MAX_DIGEST_BYTES:
+    a trigger pointed at /dev/zero or a FIFO would otherwise hang the sentinel thread for good."""
     try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return "not-a-regular-file"
         h = hashlib.sha256()
+        read = 0
         with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
+            while read < MAX_DIGEST_BYTES:
+                chunk = fh.read(min(65536, MAX_DIGEST_BYTES - read))
+                if not chunk:
+                    break
+                read += len(chunk)
                 h.update(chunk)
-        return h.hexdigest()
+        return h.hexdigest() + ("+truncated" if read >= MAX_DIGEST_BYTES else "")
     except FileNotFoundError:
         return "missing"
     except OSError as exc:
@@ -313,32 +336,35 @@ class TriggerEngine:
     def tick(self, now: float | None = None) -> int:
         now = now or time.time()
         fired = 0
-        with self.lock:
-            for t in self.db.triggers(enabled_only=True):
-                if t["expires_at"] and t["expires_at"] < now:
-                    self.db.trigger_set(t["id"], enabled=0)
-                    self.db.add_event("trigger", f"trigger_expired:{t['name']}", "info", f"trigger {t['name']} expired and was disabled", trigger_id=t["id"])
-                    continue
-                if t["kind"] == "log":
+        # NB: `evaluate` runs shell commands and opens sockets (up to the trigger's own timeout).
+        # self.lock is NOT held across that — the journal thread takes the same lock for every
+        # matching log line, and stalling it would stall real-time banning.
+        for t in self.db.triggers(enabled_only=True):
+            if t["expires_at"] and t["expires_at"] < now:
+                self.db.trigger_set(t["id"], enabled=0)
+                self.db.add_event("trigger", f"trigger_expired:{t['name']}", "info", f"trigger {t['name']} expired and was disabled", trigger_id=t["id"])
+                continue
+            if t["kind"] == "log":
+                with self.lock:  # shares log_windows with on_journal
                     fired += self._log_recovery(t, now)
-                    continue
-                if t["last_eval"] and now - t["last_eval"] < t["interval_s"]:
-                    continue
-                try:
-                    hit, value, detail, state = evaluate(t, self.sampler)
-                except Exception as exc:  # noqa: BLE001 — a broken trigger must not kill the sentinel
-                    log.warning("trigger %s failed: %s", t["name"], exc)
-                    self.db.trigger_set(t["id"], last_eval=now, last_value=f"error: {exc}"[:200])
-                    continue
-                streak = t["streak"] + 1 if hit else 0
-                fields = {"last_eval": now, "last_value": value[:200], "streak": streak}
-                if hit and streak >= t["consecutive"]:
-                    fired += self._fire(t, detail, now, fields, state)
-                elif not hit and state.get("active"):
-                    self._recover(t, detail, now, state)
-                    fired += bool(t["incident_id"])
-                fields["state"] = state
-                self.db.trigger_set(t["id"], **fields)
+                continue
+            if t["last_eval"] and now - t["last_eval"] < t["interval_s"]:
+                continue
+            try:
+                hit, value, detail, state = evaluate(t, self.sampler)
+            except Exception as exc:  # noqa: BLE001 — a broken trigger must not kill the sentinel
+                log.warning("trigger %s failed: %s", t["name"], exc)
+                self.db.trigger_set(t["id"], last_eval=now, last_value=f"error: {exc}"[:200])
+                continue
+            streak = t["streak"] + 1 if hit else 0
+            fields = {"last_eval": now, "last_value": value[:200], "streak": streak}
+            if hit and streak >= t["consecutive"]:
+                fired += self._fire(t, detail, now, fields, state)
+            elif not hit and state.get("active"):
+                self._recover(t, detail, now, state)
+                fired += bool(t["incident_id"])
+            fields["state"] = state
+            self.db.trigger_set(t["id"], **fields)
         if fired:
             self.on_fire()
         return fired
@@ -363,19 +389,29 @@ class TriggerEngine:
             except re.error:
                 continue
             with self.lock:
-                win = self.log_windows.setdefault(t["id"], deque())
+                # only the newest min_count timestamps matter, and a flood of matching lines must
+                # not grow this without bound (window_s can be a whole day)
+                need = max(1, int(spec["min_count"]))
+                win = self.log_windows.get(t["id"])
+                if win is None or win.maxlen != need:
+                    win = deque(win or (), maxlen=need)
+                    self.log_windows[t["id"]] = win
                 samples = self.log_samples.setdefault(t["id"], deque(maxlen=6))
                 win.append(e["ts"])
                 samples.append(f"[{e['ident'] or e['unit']}] {e['msg'][:300]}")
                 while win and win[0] < e["ts"] - spec["window_s"]:
                     win.popleft()
-                if len(win) >= spec["min_count"]:
+                if len(win) >= need:
+                    # cheap in-memory cooldown check first: during a burst this would otherwise do
+                    # a SELECT and an UPDATE for every single matching line, on the journal thread
+                    if t["last_fired"] and time.time() - t["last_fired"] < t["cooldown_s"]:
+                        continue
                     cur = self.db.trigger(t["name"])  # fresh state for cooldown
                     if not cur or not cur["enabled"]:
                         continue
                     now = time.time()
                     fields, state = {"last_eval": now, "last_value": str(len(win))}, dict(cur["state"])
-                    detail = f"{len(win)} matching log lines in {spec['window_s']}s:\n" + "\n".join(samples)
+                    detail = f"{len(win)} or more matching log lines in {spec['window_s']}s:\n" + "\n".join(samples)
                     if self._fire(cur, detail, now, fields, state):
                         fired = True
                     fields["state"] = state

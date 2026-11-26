@@ -21,6 +21,7 @@ means and what to do*.** A quiet server costs a few LLM runs per day, not one pe
 | Attack response | Sentinel bans immediately; routine bans are `info` events (no LLM) | An LLM is too slow and costly for floods. It is woken only for **notable** events: attack waves, baseline anomalies, new-IP logins, refused or failed bans, private-IP web abuse, triggers, external events. |
 | Firewall | Own nftables table `inet warden` (priority -10, policy accept) | Coexists with ufw/Docker. Drops only banned sources and per-source floods. Bans live in set timeouts, so they expire even if Warden dies. |
 | LLM | Provider-agnostic (`warden/llm/`) | Canonical messages = OpenAI chat format. `openai_compat` covers DeepSeek, OpenAI, OpenRouter, Groq, Mistral, Gemini, Ollama and vLLM; `anthropic` covers Claude. Optional `LLM_FALLBACK_*`. |
+| Outbound HTTP | **`warden/net.py` only** — pinned host, no redirects, no proxies | Every request (LLM, Cloudflare) goes through `net.request`, built on `http.client`: https only (http just to loopback), the host must match the one fixed in config, 3xx is an error, `HTTP(S)_PROXY` is ignored, no `file:`/`ftp:` handlers, verified TLS, bounded response. The API key therefore cannot reach any host but the provider's. |
 | Prompt caching | **Static system prompt**; volatile data in the task message; batched trimming | DeepSeek and OpenAI cache identical prefixes automatically; Anthropic gets `cache_control` breakpoints. Measured cache hit rate 86–95%. |
 | Context | Always-on aging + checkpoint summaries + capped cross-run inputs | Every step resends the conversation; nothing injected or stored may grow without bound (see lifecycle section). |
 | State | SQLite `/var/lib/warden/warden.db` (WAL) | Routines (+ suppressions, last reviewed outputs), triggers, incidents + notes, events, bans, error signatures, audit log, runs (+ cached tokens), memory, kv. |
@@ -76,6 +77,7 @@ warden/
   config.py        .env parsing, Settings, provider presets, TUNABLE bounds (NFT_TUNABLES reload the firewall)
   daemon.py        Warden (wiring, job runners, reporting, budget) + Daemon (main loop, onboarding, routing, backoff)
   sentinel.py      reflex layer: SSH/DB/mail auth rules, web detectors, conn floods, anomalies, attack waves
+  net.py           the only outbound HTTP client: pinned host, no redirects/proxies, bounded reads
   metrics.py       /proc parsers, Sampler (gauges + rates + disk ETA), TcpTable, AnomalyDetector (EWMA)
   journal.py       JournalStream (journalctl -f), FileTailer, ErrorTracker (normalised error signatures)
   triggers.py      trigger kinds, validation, evaluation, real-time log triggers, built-in defaults
@@ -144,12 +146,25 @@ Warden's own logs go to journald (rotated by journald). The host's logs are the 
 ## Safety invariants: do not weaken without a very good reason
 
 - Every tool call is written to the `actions` audit table.
-- The `safety.check_command` denylist applies in **all** modes:
-  - disk wipes and `rm -rf /`
-  - reboot/shutdown unless `WARDEN_ALLOW_REBOOT` (token-based detection, so words inside quoted patterns don't false-positive)
-  - `curl | sh`, flushing firewalls
-  - stopping or disabling ssh or warden
-  - reading secrets: Warden's env file, app `.env` files, private keys, shadow
+- The `safety.check_command` denylist applies in **all** modes. Regexes catch the textual forms;
+  `_token_deny` re-checks the *parsed* command, so quoting, wrappers and flag order can't hide it:
+  - disk wipes and `rm -rf /` (including `rm -rf "/"` and a target built from a variable)
+  - reboot/shutdown unless `WARDEN_ALLOW_REBOOT` (token-based, so words inside quoted patterns don't false-positive; covers `systemctl start reboot.target`, `isolate rescue.target`, `exec`/`nohup reboot`)
+  - `curl | sh`, flushing firewalls, `nft flush set … warden`
+  - stopping or disabling ssh or warden; `systemctl edit/restart warden`
+  - reading secrets — **by path, not by verb**: `is_secret_path` is applied to every argument of
+    every non-metadata binary, after globs and brace lists are expanded (`/etc/shado[w]`,
+    `/etc/warden/*`, `/etc/{shadow,}`), `//`, `..` and symlinks are resolved, and embedded paths
+    are unpacked (`curl -d@/root/.pgpass`, `f=/etc/shadow`). Only `ls`/`stat`/`file`/`find`/
+    `sha256sum`/`chmod`… may name one. Variable expansion is refused outright in read-only mode,
+    and in any mode a `$(…)`/`` ` ``/`$VAR` command has its secret check applied to every token,
+    so `f=/etc/shad; cat ${f}ow` cannot smuggle a path past it.
+  - handing *run-time* paths to a reader (`find … | xargs cat`, `find … -exec cat {} +`): no
+    argument names a secret, so nothing can vet them. Only consumers that cannot reveal contents
+    (`sha256sum`, `stat`, `wc`…) may take path names from stdin or `-exec`. A collector that
+    prints file contents must name its files — see `integrity_sweep.authorized_keys`.
+  - writing Warden's own config or code (`/etc/warden/`, `/opt/warden/`, the unit file), including
+    through a shell redirect — the agent must not be able to repoint `LLM_BASE_URL` and restart.
 - Never ban protected IPs: loopback, `WARDEN_ALLOWLIST`, the host's own addresses, recent successful SSH logins. Web detectors never ban private IPs unless `WEB_BAN_PRIVATE=true`.
 - `write_file` and `replace_in_file` back up, write atomically, validate known configs (`sshd -t`, `visudo -c`, `nginx -t`, `nft -c`, …) and roll back on failure.
 - Collectors and command triggers run without LLM review, so they must classify as read-only (`{since}` is substituted before the check).
@@ -168,7 +183,7 @@ Warden's own logs go to journald (rotated by journald). The host's logs are the 
 ## Commands
 
 ```bash
-python -m unittest discover -s tests -t .     # 92 tests, any OS, no root/network
+python -m unittest discover -s tests -t .     # 138 tests, any OS, no root (loopback socket only)
 sudo ./install.sh --extras                    # install on Ubuntu
 warden status | onboard | run security_pulse [--force] | ask "..." | event "..." | test-llm | test-email
 journalctl -u warden -f
@@ -182,3 +197,8 @@ If it speaks the OpenAI chat-completions API, add a preset to `config.PROVIDER_P
 `LLM_PROVIDER=custom` + `LLM_BASE_URL`). Otherwise implement `llm.base.Provider.chat()`, converting
 to and from the canonical message list. Report usage as `{"in", "out", "cached"}` and register the
 provider in `llm/__init__.py`.
+
+Send the request with `llm.base.post_json(url, headers, payload, cfg.timeout, cfg.allowed_hosts)` —
+never `urllib`/`requests` directly. A preset's host is pinned: `LLM_BASE_URL` may only point
+somewhere else under `LLM_PROVIDER=custom`, and then still over https unless the host is loopback.
+Add the provider to `FREE_HOST_PROVIDERS` only if it is self-hosted, like `ollama`.

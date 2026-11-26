@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import smtplib
 import ssl
 import time
@@ -12,6 +13,20 @@ from warden import __version__
 from warden.config import severity_rank
 
 log = logging.getLogger("warden.notify")
+
+MAX_SEND_ATTEMPTS = 6
+
+
+def _attempts(row) -> int:
+    """How many digests have already tried to deliver this queued mail."""
+    m = re.search(r"attempt (\d+)", row["error"] or "")
+    return int(m.group(1)) if m else 0
+
+
+def _subject(text: str) -> str:
+    """A header cannot hold CR/LF. Titles are written by the LLM, and a newline in one made
+    EmailMessage raise, so the report was dropped instead of sent."""
+    return " ".join(str(text).split())[:200] or "(no subject)"
 
 
 class Mailer:
@@ -25,7 +40,7 @@ class Mailer:
         """Send now if within throttle, else queue for the next digest. Returns a status string."""
         if not force and not self.should_email(severity):
             return f"not emailed (severity {severity} < EMAIL_MIN_SEVERITY {self.s.email_min_severity})"
-        subject = f"[warden][{self.s.hostname}][{severity.upper()}] {title}"[:200]
+        subject = _subject(f"[warden][{self.s.hostname}][{severity.upper()}] {title}")
         full = self._wrap(body, severity)
         if not self.s.email_configured:
             self.db.email_log(subject, severity, full, sent=False, error="email not configured")
@@ -45,10 +60,22 @@ class Mailer:
         if self.db.emails_sent_since(time.time() - 3600) >= self.s.email_max_per_hour:
             return None
         top = max(queued, key=lambda e: severity_rank(e["severity"]))["severity"]
-        subject = f"[warden][{self.s.hostname}][{top.upper()}] digest of {len(queued)} queued reports"
+        subject = _subject(f"[warden][{self.s.hostname}][{top.upper()}] digest of {len(queued)} queued reports")
         body = "\n\n".join(f"===== {e['subject']} ({time.strftime('%Y-%m-%d %H:%M', time.localtime(e['ts']))}) =====\n{e['body']}" for e in queued)
         status = self._send_logged(subject, top, body[:200000])
-        self.db.emails_mark([e["id"] for e in queued], "sent in digest" if status == "sent" else "digest failed")
+        if status == "sent":
+            self.db.emails_mark([e["id"] for e in queued], "sent in digest")
+        else:
+            # Keep them queued so the next digest retries: an SMTP outage must not silently
+            # swallow alerts. Give up only after MAX_SEND_ATTEMPTS so the queue cannot grow for ever.
+            for e in queued:
+                tries = _attempts(e) + 1
+                if tries < MAX_SEND_ATTEMPTS:
+                    self.db.emails_mark([e["id"]], f"queued (attempt {tries})")
+            given_up = [e["id"] for e in queued if _attempts(e) + 1 >= MAX_SEND_ATTEMPTS]
+            if given_up:
+                self.db.emails_mark(given_up, f"gave up after {MAX_SEND_ATTEMPTS} attempts: {status}"[:500])
+                log.error("gave up delivering %d queued email(s)", len(given_up))
         return status
 
     def _wrap(self, body: str, severity: str) -> str:
@@ -81,16 +108,25 @@ class Mailer:
         ctx = ssl.create_default_context()
         if self.s.smtp_port == 465:
             with smtplib.SMTP_SSL(self.s.smtp_host, self.s.smtp_port, context=ctx, timeout=30) as smtp:
-                self._login_send(smtp, msg)
+                self._login_send(smtp, msg, encrypted=True)
         else:
             with smtplib.SMTP(self.s.smtp_host, self.s.smtp_port, timeout=30) as smtp:
                 smtp.ehlo()
+                encrypted = False
                 if smtp.has_extn("starttls"):
                     smtp.starttls(context=ctx)
                     smtp.ehlo()
-                self._login_send(smtp, msg)
+                    encrypted = True
+                self._login_send(smtp, msg, encrypted)
 
-    def _login_send(self, smtp, msg) -> None:
+    def _login_send(self, smtp, msg, encrypted: bool) -> None:
         if self.s.smtp_user:
+            # STARTTLS can be stripped by anything on the path. Never hand the password to a
+            # plaintext session: a relay on loopback needs no password, anything else needs TLS.
+            if not encrypted and self.s.smtp_require_tls:
+                raise smtplib.SMTPException(
+                    f"{self.s.smtp_host}:{self.s.smtp_port} offered no STARTTLS; refusing to send "
+                    "SMTP_USER/SMTP_PASSWORD in the clear (set SMTP_REQUIRE_TLS=false to allow it)"
+                )
             smtp.login(self.s.smtp_user, self.s.smtp_password)
         smtp.send_message(msg)

@@ -197,10 +197,71 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.fw.banned, {})
         self.assertIn("web_logs_show_proxy_ips", [e["kind"] for e in self.db.pending_events()])
 
+    def test_a_dead_sentinel_is_stopped_before_it_is_replaced(self):
+        """Its JournalStream is a separate, still-running thread. Leaving it alive would give
+        every journal entry two sets of handlers — and two bans per threshold crossing."""
+        import types
+
+        import warden.daemon as dmod
+
+        stopped, created = [], []
+
+        class Dead:
+            stream = None
+
+            def is_alive(self):
+                return False
+
+            def stop(self):
+                stopped.append(True)
+
+        class Fresh:
+            def __init__(self, *a, **kw):
+                created.append(self)
+                self.stream = None
+
+            def start(self):
+                pass
+
+        stub = types.SimpleNamespace(sentinel=Dead(), db=self.db, s=self.s, bans=self.bans,
+                                     wake=lambda: None, sampler=None, tracker=None)
+        real = dmod.Sentinel
+        dmod.Sentinel = Fresh
+        try:
+            dmod.Daemon.check_threads(stub)
+        finally:
+            dmod.Sentinel = real
+        self.assertEqual(stopped, [True], "the dead sentinel's journal stream was left running")
+        self.assertEqual(len(created), 1)
+        self.assertIs(stub.sentinel, created[0])
+
     def test_parse_ranges(self):
-        from warden.proxies import parse_ranges
+        from warden.proxies import parse_ranges, too_broad
 
         self.assertEqual(parse_ranges("173.245.48.0/20\nbogus\n2400:cb00::/32\n"), ["173.245.48.0/20", "2400:cb00::/32"])
+        # a tampered or broken published list must not make the whole internet unbannable
+        self.assertTrue(too_broad("0.0.0.0/0"))
+        self.assertTrue(too_broad("::/0"))
+        self.assertFalse(too_broad("104.16.0.0/13"))
+        self.assertFalse(too_broad("2a06:98c0::/29"))
+
+    def test_a_failed_edge_unblock_keeps_the_rule_id(self):
+        """Clearing edge_rule after a failed DELETE would leave the IP blocked at Cloudflare
+        for ever, with nothing left pointing at the rule."""
+        self.edge.unblock = lambda rule: (False, "api down")
+        ok, _ = self.bans.ban("45.155.205.67", "x", "test", minutes=1, edge=True)
+        self.assertTrue(ok)
+        self.bans.unban("45.155.205.67", "manual", "test")
+        self.assertEqual(self.db.ban_get("45.155.205.67")["edge_rule"], "rule-45.155.205.67")
+
+    def test_rebanning_does_not_orphan_an_old_edge_rule(self):
+        self.bans.ban("45.155.205.68", "x", "test", minutes=1, edge=True)
+        self.db.x("UPDATE bans SET active=0 WHERE ip=?", ("45.155.205.68",))
+        self.edge.unblock = lambda rule: (False, "api down")
+        ok, msg = self.bans.ban("45.155.205.68", "again", "test", minutes=1, edge=True)
+        self.assertTrue(ok)
+        self.assertIn("kept the earlier rule", msg)
+        self.assertEqual(self.db.ban_get("45.155.205.68")["edge_rule"], "rule-45.155.205.68")
 
 
 if __name__ == "__main__":
