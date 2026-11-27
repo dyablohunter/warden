@@ -85,7 +85,7 @@ warden/
   agent.py         LLM tool loop, per-kind step limits, token cap, context compaction, cached-token accounting
   prompts.py       static system prompt + situation block + per-task prompts (data wrapped as untrusted)
   tools.py         tools exposed to the LLM, gated by autonomy + safety, all audited
-  safety.py        command denylist, read-only classifier, secret-path guard, config validators
+  safety.py        bash-accurate command parser, read-only allowlist, full-mode denylist, secret-path guard, config validators
   firewall.py      nftables ruleset + BanManager (protected IPs, escalating durations, edge bans, edge expiry)
   proxies.py       trusted proxies (Cloudflare ranges, weekly refresh) + CloudflareEdge (IP Access Rules API)
   notify.py        SMTP mailer with throttle + digest
@@ -191,8 +191,8 @@ What they enforce:
 - A log line can only get the IP that the logging daemon itself wrote banned, never one the
   client typed: right-most field for sshd/MySQL/dovecot, the left-anchored host for "Protocol
   major versions differ", and **process ID correlation for PostgreSQL** (`connection received`
-  then the failure from the same backend). That needs `log_connections = on`; onboarding should
-  suggest it on hosts running Postgres.
+  then the failure from the same backend). That needs `log_connections = on`; the onboarding
+  prompt asks the agent to enable it (or tell the operator) on hosts running Postgres.
 - `write_file`/`replace_in_file` back up, write atomically through a random temp file, follow a
   symlink only after the guards have checked its target, validate known configs (`sshd -t`,
   `visudo -c`, `nginx -t`, `nft -c`, …) and roll back on failure. `read_file` checks the file it
