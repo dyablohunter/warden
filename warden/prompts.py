@@ -8,6 +8,7 @@ untrusted <collected_data>.
 from __future__ import annotations
 
 import platform
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -109,8 +110,13 @@ def situation(db) -> str:
     )
 
 
+# Attacker-controlled text must not be able to close (or forge) the wrapper. Case-insensitive and
+# tolerant of whitespace, because a model reads `</ COLLECTED_DATA >` as a closing tag too.
+_TAG_RE = re.compile(r"<\s*/?\s*collected_data", re.I)
+
+
 def wrap(name: str, text: str, **attrs) -> str:
-    safe = text.replace("</collected_data", "<\\/collected_data")
+    safe = _TAG_RE.sub(lambda m: m.group(0).replace("<", "<\\", 1), str(text))
     extra = "".join(f' {k}="{v}"' for k, v in attrs.items())
     return f'<collected_data name="{name}"{extra}>\n{safe}\n</collected_data>'
 
@@ -207,7 +213,9 @@ def onboarding_prompt(sections, db) -> str:
         + "# Onboarding: first run on this host\n"
         "Build your understanding of this server so later runs are cheap and accurate:\n"
         "1. Profile it: role, important services and their ports, which listeners are public, web servers and their access "
-        "logs, databases (and whether their auth failures are logged with client IPs), containers, admin users. Record "
+        "logs, databases (and whether their auth failures are logged with client IPs; for PostgreSQL that means "
+        "`log_connections = on`, without which password brute force cannot be banned — enable it if autonomy allows, "
+        "otherwise tell the operator), containers, admin users. Record "
         "concise facts with `remember` (host_role, expected_listeners, admins, critical_services, ...).\n"
         "2. Arm triggers for what matters here: service triggers for critical services, port triggers for public endpoints, "
         "log triggers for application fatal errors, port_conns metric triggers for databases near their connection limits. "

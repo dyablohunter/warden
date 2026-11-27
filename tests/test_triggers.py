@@ -121,6 +121,23 @@ class TriggerTests(unittest.TestCase):
         triggers.TriggerEngine(db).tick()
         self.assertEqual(db.trigger("exp")["enabled"], 0)
 
+    def test_log_window_is_bounded(self):
+        db = make_db()
+        t, err = triggers.validate({"name": "flood", "kind": "log", "severity": "low", "cooldown_s": 3600,
+                                    "spec": {"pattern": "boom", "min_count": 3, "window_s": 86400}})
+        self.assertIsNone(err)
+        db.trigger_upsert(t, "test")
+        eng = triggers.TriggerEngine(db)
+        for i in range(500):
+            eng.on_journal({"ts": time.time(), "msg": "boom", "ident": "x", "unit": "", "prio": 3})
+        win = eng.log_windows[db.trigger("flood")["id"]]
+        self.assertLessEqual(len(win), 3, "the window grew with every matching line")
+
+    def test_file_trigger_refuses_a_non_regular_file(self):
+        devnull = "/dev/null" if os.name != "nt" else "NUL"
+        self.assertNotEqual(triggers._file_digest(devnull), "missing")
+        self.assertIn(triggers._file_digest(os.path.dirname(__file__)), ("not-a-regular-file", "error:IsADirectoryError", "error:PermissionError"))
+
 
 if __name__ == "__main__":
     unittest.main()

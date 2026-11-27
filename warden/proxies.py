@@ -14,9 +14,10 @@ import functools
 import ipaddress
 import json
 import logging
+import re
 import time
-import urllib.error
-import urllib.request
+
+from warden import net
 
 log = logging.getLogger("warden.proxies")
 
@@ -27,8 +28,13 @@ CLOUDFLARE_V4 = [
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 ]
 CLOUDFLARE_V6 = ["2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32"]
-CF_URLS = ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6")
+CF_HOST = "www.cloudflare.com"
+CF_URLS = (f"https://{CF_HOST}/ips-v4", f"https://{CF_HOST}/ips-v6")
 REFRESH_EVERY = 7 * 86400
+# A downloaded list must stay within these prefix sizes. Cloudflare's broadest published ranges are
+# a /13 (v4) and a /29 (v6); anything broader would make huge swathes of the internet unbannable.
+MIN_PREFIX = {4: 8, 6: 19}
+_RULE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def parse_ranges(text: str) -> list[str]:
@@ -39,6 +45,15 @@ def parse_ranges(text: str) -> list[str]:
         except ValueError:
             continue
     return out
+
+
+def too_broad(cidr: str) -> bool:
+    """True if a CIDR covers more of the internet than any real CDN range would."""
+    try:
+        n = ipaddress.ip_network(cidr, strict=False)
+    except ValueError:
+        return True
+    return n.prefixlen < MIN_PREFIX[n.version]
 
 
 class Proxies:
@@ -95,12 +110,28 @@ class Proxies:
         if not force and time.time() - last < REFRESH_EVERY:
             return "fresh"
         ranges: list[str] = []
+        dropped = 0
         try:
             for url in CF_URLS:
-                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "warden-agent"}), timeout=15) as r:
-                    ranges += parse_ranges(r.read().decode())
-        except (urllib.error.URLError, OSError) as exc:
+                # these URLs answer 200 directly; follow_same_host only covers cloudflare.com
+                # later moving the list behind a redirect. It can never leave the pinned host,
+                # and this request carries no credentials.
+                r = net.request(
+                    "GET", url, allowed_hosts={CF_HOST}, timeout=15, max_bytes=256 * 1024,
+                    headers={"User-Agent": "warden-agent", "Accept": "text/plain"},
+                    follow_same_host=2,
+                )
+                if r.status != 200:
+                    return f"refresh failed: HTTP {r.status} from {url}"
+                for cidr in parse_ranges(r.text()):
+                    if too_broad(cidr):
+                        dropped += 1
+                    else:
+                        ranges.append(cidr)
+        except net.NetError as exc:
             return f"refresh failed: {exc}"
+        if dropped:
+            log.warning("ignored %d implausibly broad range(s) in Cloudflare's published list", dropped)
         if len(ranges) < 10:
             return "refresh returned too few ranges; keeping the current list"
         self.db.kv_set("proxies.cloudflare", json.dumps({"ts": time.time(), "ranges": ranges}))
@@ -111,33 +142,44 @@ class Proxies:
 class CloudflareEdge:
     """Block single IPs at Cloudflare via IP Access Rules (account- or zone-scoped)."""
 
-    API = "https://api.cloudflare.com/client/v4"
+    HOST = "api.cloudflare.com"
+    API = f"https://{HOST}/client/v4"
 
     def __init__(self, token: str = "", account_id: str = "", zone_id: str = ""):
         self.token = token
-        self.scope = f"accounts/{account_id}" if account_id else (f"zones/{zone_id}" if zone_id else "")
+        self.scope = ""
+        # the ids go into the URL path, so only [A-Za-z0-9_-] is accepted; an account id wins
+        # over a zone id, but a malformed account id must not hide a valid zone id
+        for kind, ident in (("accounts", account_id), ("zones", zone_id)):
+            if not ident:
+                continue
+            if _RULE_ID_RE.match(ident):
+                self.scope = f"{kind}/{ident}"
+                break
+            log.error("ignoring malformed Cloudflare %s id %r", kind[:-1], ident[:32])
 
     @property
     def enabled(self) -> bool:
         return bool(self.token and self.scope)
 
     def _call(self, method: str, path: str, body: dict | None = None) -> dict:
-        req = urllib.request.Request(
-            f"{self.API}/{self.scope}/firewall/access_rules/rules{path}",
-            data=json.dumps(body).encode() if body is not None else None,
-            method=method,
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-        )
+        """Always returns a dict; never raises. 'success' is False on any failure."""
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                return json.loads(r.read().decode() or "{}")
-        except urllib.error.HTTPError as exc:
-            try:
-                return json.loads(exc.read().decode() or "{}") | {"success": False, "http": exc.code}
-            except json.JSONDecodeError:
-                return {"success": False, "http": exc.code}
-        except (urllib.error.URLError, OSError) as exc:
+            r = net.request(
+                method, f"{self.API}/{self.scope}/firewall/access_rules/rules{path}",
+                allowed_hosts={self.HOST}, timeout=15, max_bytes=1024 * 1024,
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+                body=json.dumps(body).encode() if body is not None else None,
+            )
+        except net.NetError as exc:
             return {"success": False, "errors": [{"message": str(exc)}]}
+        try:
+            data = r.json()
+        except net.NetError as exc:
+            data = {"errors": [{"message": str(exc)}]}
+        if r.status >= 300:
+            return {**data, "success": False, "http": r.status}
+        return data
 
     def block(self, ip: str, note: str) -> tuple[bool, str]:
         """-> (ok, rule_id or error)."""
@@ -145,12 +187,16 @@ class CloudflareEdge:
             return False, "Cloudflare edge bans not configured"
         target = "ip6" if ":" in ip else "ip"
         res = self._call("POST", "", {"mode": "block", "configuration": {"target": target, "value": ip}, "notes": f"warden: {note}"[:500]})
-        if res.get("success") and res.get("result", {}).get("id"):
-            return True, res["result"]["id"]
+        rule_id = (res.get("result") or {}).get("id") if isinstance(res.get("result"), dict) else None
+        if res.get("success") and isinstance(rule_id, str) and _RULE_ID_RE.match(rule_id):
+            return True, rule_id
         return False, json.dumps(res.get("errors") or res)[:300]
 
     def unblock(self, rule_id: str) -> tuple[bool, str]:
         if not self.enabled:
             return False, "not configured"
+        if not _RULE_ID_RE.match(rule_id or ""):
+            # cannot name a real rule, so there is nothing left to delete; let the caller forget it
+            return True, f"malformed rule id {str(rule_id)[:40]!r}"
         res = self._call("DELETE", f"/{rule_id}")
         return bool(res.get("success")) or res.get("http") == 404, json.dumps(res.get("errors") or "")[:300]

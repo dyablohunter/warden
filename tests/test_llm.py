@@ -49,6 +49,7 @@ class LLMTests(unittest.TestCase):
     def test_openai_payload(self):
         class Cfg:
             model, temperature, max_tokens, api_key, base_url, timeout = "m", 0.1, 100, "k", "u", 5
+            allowed_hosts = {"api.anthropic.com"}
 
         p = OpenAICompatProvider(Cfg())
         payload = p.build_payload([{"role": "user", "content": "x"}], [{"name": "t", "description": "d", "parameters": {"type": "object"}}])
@@ -67,10 +68,11 @@ class LLMTests(unittest.TestCase):
 
         class Cfg:
             model, temperature, max_tokens, api_key, base_url, timeout = "m", 0.1, 100, "k", "u", 5
+            allowed_hosts = {"api.anthropic.com"}
 
         import warden.llm.anthropic as mod
         orig = mod.post_json
-        mod.post_json = lambda url, h, payload, t: sent.setdefault("p", payload) and {"content": [], "usage": {}}
+        mod.post_json = lambda url, h, payload, t, hosts: sent.setdefault("p", payload) and {"content": [], "usage": {}}
         try:
             AnthropicProvider(Cfg()).chat(self.HISTORY, [{"name": "t", "description": "d", "parameters": {"type": "object"}}])
         finally:
@@ -84,6 +86,34 @@ class LLMTests(unittest.TestCase):
         self.assertEqual(parse_arguments(""), ({}, None))
         self.assertEqual(parse_arguments({"a": 1}), ({"a": 1}, None))
         self.assertIsNotNone(parse_arguments("[1]")[1])
+
+    def test_fallback_skips_a_failed_primary_for_a_while(self):
+        """Every step must not sit through the dead primary's retry backoff again."""
+        from warden.llm import FallbackProvider
+        from warden.llm.base import LLMError
+
+        class P:
+            cfg, label = None, "p"
+
+            def __init__(self, fail):
+                self.fail, self.calls = fail, 0
+
+            def chat(self, m, t):
+                self.calls += 1
+                if self.fail:
+                    raise LLMError("down")
+                return "ok"
+
+        primary, secondary = P(fail=True), P(fail=False)
+        fb = FallbackProvider(primary, secondary)
+        for _ in range(5):
+            self.assertEqual(fb.chat([], []), "ok")
+        self.assertEqual(primary.calls, 1, "the dead primary was retried on every step")
+        self.assertEqual(secondary.calls, 5)
+        fb._primary_down_until = 0  # cooldown over: the primary gets another chance
+        primary.fail = False
+        fb.chat([], [])
+        self.assertEqual(primary.calls, 2)
 
 
 if __name__ == "__main__":

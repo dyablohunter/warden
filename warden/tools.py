@@ -6,6 +6,8 @@ import os
 import re
 import shlex
 import shutil
+import stat
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,21 +69,51 @@ def t_run_command(ctx: ToolContext, command: str, reason: str = "", timeout: int
     return res.render()
 
 
+def _real(path: str) -> str:
+    """Where this path actually lands once every symlink is followed."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
+def _opened_path(fd: int) -> str | None:
+    """The real path behind an open descriptor (Linux), or None where /proc is unavailable."""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
 def t_read_file(ctx: ToolContext, path: str, tail_lines: int = 0, grep: str = "", max_bytes: int = 20000) -> str:
-    if safety.is_secret_path(path):
+    # check the name the agent gave *and* what it resolves to: a symlink must not reach a secret
+    if any(safety.is_secret_path(c) for c in (path, _real(path))):
         return "BLOCKED: secret file (credentials/keys are never sent to the LLM)"
     p = Path(path)
-    if not p.is_file():
-        return f"ERROR: {path} is not a regular file" + (" (it is a directory; use run_command ls)" if p.is_dir() else "")
+    if p.is_dir():
+        return f"ERROR: {path} is not a regular file (it is a directory; use run_command ls)"
     max_bytes = max(1000, min(int(max_bytes or 20000), 100000))
     try:
-        size = p.stat().st_size
-        with open(p, "rb") as fh:
+        # O_NONBLOCK: a FIFO must not hang the agent at open()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        return f"ERROR: {exc}"
+    with os.fdopen(fd, "rb") as fh:
+        # Check what was actually opened, not what the name pointed at a moment ago: a symlink
+        # swapped in between the check above and open() must not turn this into a secret read.
+        opened = _opened_path(fh.fileno())
+        if opened and safety.is_secret_path(opened):
+            return "BLOCKED: secret file (credentials/keys are never sent to the LLM)"
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return f"ERROR: {path} is not a regular file"
+        size = st.st_size
+        try:
             if tail_lines or size > max_bytes * 4:
                 fh.seek(max(0, size - max_bytes * 4))
             data = fh.read(max_bytes * 4)
-    except OSError as exc:
-        return f"ERROR: {exc}"
+        except OSError as exc:
+            return f"ERROR: {exc}"
     if b"\x00" in data[:4096]:
         return f"{path}: binary file ({size} bytes)"
     text = data.decode("utf-8", "replace")
@@ -98,11 +130,63 @@ def t_read_file(ctx: ToolContext, path: str, tail_lines: int = 0, grep: str = ""
     return f"{path} ({size} bytes{', showing tail' if size > max_bytes * 4 else ''}):\n" + util.truncate(out, max_bytes)
 
 
+def _read_umask() -> int:
+    mask = os.umask(0o022)  # the only portable way to read it is to set it; put it straight back
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _read_umask()  # read once at import, before any worker threads exist
+
+
+def _fchown(fd: int, uid: int, gid: int) -> None:
+    try:
+        os.fchown(fd, uid, gid)
+    except (AttributeError, OSError):  # not POSIX, or not permitted
+        pass
+
+
+def _fchmod(fd: int, bits: int) -> None:
+    try:
+        os.fchmod(fd, bits)
+    except (AttributeError, OSError):
+        pass
+
+
+def _backup_path(ctx: ToolContext, p: Path) -> Path:
+    """A fresh backup path. Two edits in the same second must not overwrite the first backup."""
+    rel = str(p).replace("\\", "/").lstrip("/").replace(":", "")
+    base = ctx.settings.backup_dir / time.strftime("%Y%m%d-%H%M%S")
+    candidate = base / rel
+    n = 1
+    while candidate.exists():
+        candidate = base / f"{rel}.{n}"
+        n += 1
+    return candidate
+
+
 def _write(ctx: ToolContext, path: str, content: str, reason: str, mode: str | None = None, validate_command: str | None = None) -> str:
-    denied = safety.write_denied(path)
-    if denied:
-        return f"BLOCKED: {denied}"
-    p = Path(os.path.normpath(path))
+    # the literal path and the path it resolves to must both be writable: a symlink in a
+    # user-writable directory must not be able to steer a root write at /etc/shadow
+    for candidate in (path, _real(path)):
+        denied = safety.write_denied(candidate)
+        if denied:
+            return f"BLOCKED: {denied}"
+        if safety.is_secret_path(candidate):
+            return "BLOCKED: secret file (credentials and keys are the operator's to manage)"
+    mode_bits = None
+    if mode:
+        try:
+            mode_bits = int(str(mode), 8)
+        except (TypeError, ValueError):
+            return f"ERROR: mode must be octal digits like '640', got {mode!r}"
+        if not 0 <= mode_bits <= 0o7777:
+            return f"ERROR: mode {mode!r} is out of range"
+    # Write the file the path really names. /etc/nginx/sites-enabled/* are symlinks on every
+    # Debian/Ubuntu box, so refusing them outright would break the commonest nginx fix; following
+    # them is safe because write_denied/is_secret_path were just applied to the resolved path too.
+    followed = os.path.normpath(_real(path)) if os.path.islink(path) else os.path.normpath(path)
+    p = Path(followed)
     if p.is_dir():
         return f"ERROR: {path} is a directory"
     if validate_command:
@@ -113,21 +197,38 @@ def _write(ctx: ToolContext, path: str, content: str, reason: str, mode: str | N
     st = None
     if p.exists():
         st = p.stat()
-        backup = ctx.settings.backup_dir / time.strftime("%Y%m%d-%H%M%S") / str(p).lstrip("/")
+        backup = _backup_path(ctx, p)
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, backup)
     else:
         p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.warden-tmp")
-    tmp.write_text(content, encoding="utf-8")
-    if st:
-        os.chown(tmp, st.st_uid, st.st_gid)
-        os.chmod(tmp, st.st_mode & 0o7777)
-    if mode:
-        os.chmod(tmp, int(mode, 8))
-    elif re.match(r"^/etc/sudoers(\.d/|$)", str(p)):
-        os.chmod(tmp, 0o440)
-    os.replace(tmp, p)
+    # mkstemp: a random name created with O_EXCL and mode 0600, so a pre-planted symlink at a
+    # predictable temp name cannot capture the write. Ownership/mode are set on the fd itself.
+    fd, tmpname = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".warden-tmp")
+    try:
+        try:
+            data = content.encode("utf-8")
+            written = 0
+            while written < len(data):
+                written += os.write(fd, data[written:])
+            if st is not None:
+                _fchown(fd, st.st_uid, st.st_gid)
+                _fchmod(fd, st.st_mode & 0o7777)
+            else:
+                # mkstemp creates 0600; a new file should get what a plain create would have
+                # (0666 & ~umask, normally 0644), or a new conf.d file is unreadable to its service
+                _fchmod(fd, 0o666 & ~_UMASK)
+            if mode_bits is not None:
+                _fchmod(fd, mode_bits)
+            elif re.match(r"^/etc/sudoers(\.d/|$)", str(p)):
+                _fchmod(fd, 0o440)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmpname, p)
+    except OSError as exc:
+        Path(tmpname).unlink(missing_ok=True)
+        return f"ERROR: could not write {p}: {exc}"
     for vcmd in [c for c in (safety.validator_for(str(p)), validate_command) if c]:
         cmd = vcmd.replace("{path}", shlex.quote(str(p)))
         res = util.run(cmd, timeout=60)
@@ -146,7 +247,7 @@ def t_write_file(ctx, path: str, content: str, reason: str, mode: str = "", vali
 
 
 def t_replace_in_file(ctx, path: str, old: str, new: str, reason: str, count: int = 1) -> str:
-    if safety.is_secret_path(path):
+    if any(safety.is_secret_path(c) for c in (path, _real(path))):
         return "BLOCKED: secret file"
     p = Path(path)
     if not p.is_file():

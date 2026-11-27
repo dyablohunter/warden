@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from warden import net
 
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 AUTONOMY_LEVELS = ["observe", "contain", "full"]
@@ -21,6 +25,10 @@ PROVIDER_PRESETS: dict[str, tuple[str, str | None, str | None]] = {
     "ollama": ("openai", "http://localhost:11434/v1", None),
     "custom": ("openai", None, None),
 }
+
+# Every other provider is pinned to the host in its preset: the API key must never be sent anywhere
+# else. These two are self-hosted, so the operator chooses the host (still https unless loopback).
+FREE_HOST_PROVIDERS = {"custom", "ollama"}
 
 
 def severity_rank(sev: str) -> int:
@@ -42,8 +50,13 @@ def parse_env_file(text: str) -> dict[str, str]:
         if not sep:
             continue
         key, val = key.strip(), val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
+        if len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+            val = val[1:-1]  # the whole value is quoted: quotes inside it are literal (p4ss"word)
+        elif val[:1] in ("\"", "'"):
+            # quoted, then a trailing comment: KEY="a b" # note
+            m = re.match(r"^([\"'])(.*)\1\s+#.*$", val)
+            if m:
+                val = m.group(2)
         else:
             cut = val.find(" #")
             if cut != -1:
@@ -66,15 +79,20 @@ class LLMConfig:
     adapter: str
     base_url: str
     model: str
-    api_key: str
+    api_key: str = field(repr=False)  # never let a stray log/repr print the key
+    host: str = ""  # the only host requests may go to (see warden.net)
     temperature: float = 0.2
     max_tokens: int = 4096
     timeout: int = 180
 
+    @property
+    def allowed_hosts(self) -> set[str]:
+        return {self.host}
+
 
 @dataclass
 class Settings:
-    env: dict[str, str]
+    env: dict[str, str] = field(repr=False)  # holds every secret that was configured
     env_file: Path | None
     llm: LLMConfig | None
     llm_fallback: LLMConfig | None
@@ -104,7 +122,7 @@ class Settings:
     attack_wave_bans: int
     web_ban_private: bool
     trusted_proxies: list[str]
-    cloudflare_api_token: str
+    cloudflare_api_token: str = field(repr=False)
     cloudflare_account_id: str
     cloudflare_zone_id: str
     retention_days: int
@@ -118,7 +136,8 @@ class Settings:
     smtp_host: str
     smtp_port: int
     smtp_user: str
-    smtp_password: str
+    smtp_password: str = field(repr=False)
+    smtp_require_tls: bool
     email_min_severity: str
     email_max_per_hour: int
     email_on_start: bool
@@ -192,15 +211,32 @@ def _llm_config(env: _Env, prefix: str) -> LLMConfig | None:
         raise ValueError(f"{prefix}MODEL is required for provider {provider!r}")
     if not key and provider not in ("ollama", "custom"):
         raise ValueError(f"no API key: set {prefix}API_KEY or {provider.upper()}_API_KEY")
+    base_url = base_url.rstrip("/")
+    # Pin the endpoint: scheme, shape and (for the hosted providers) the host itself. The API key
+    # is only ever sent to this host, and warden.net re-checks it on every request.
+    try:
+        _scheme, host, _port, _path = net.check_url(base_url)
+    except ValueError as exc:
+        raise ValueError(f"{prefix}BASE_URL: {exc}") from None
+    if "?" in base_url:
+        raise ValueError(f"{prefix}BASE_URL must not contain a query string")
+    if provider not in FREE_HOST_PROVIDERS:
+        preset_host = (urllib.parse.urlsplit(base or "").hostname or "").lower()
+        if host != preset_host:
+            raise ValueError(
+                f"{prefix}BASE_URL points at {host!r}, but provider {provider!r} only talks to "
+                f"{preset_host!r}. Set {prefix}PROVIDER=custom to use a different endpoint."
+            )
     return LLMConfig(
         provider=provider,
         adapter=adapter,
-        base_url=base_url.rstrip("/"),
+        base_url=base_url,
         model=model,
         api_key=key,
-        temperature=env.float("LLM_TEMPERATURE", 0.2),
-        max_tokens=env.int("LLM_MAX_TOKENS", 4096),
-        timeout=env.int("LLM_TIMEOUT", 180),
+        host=host,
+        temperature=env.float(prefix + "TEMPERATURE", env.float("LLM_TEMPERATURE", 0.2)),
+        max_tokens=env.int(prefix + "MAX_TOKENS", env.int("LLM_MAX_TOKENS", 4096)),
+        timeout=max(10, min(600, env.int(prefix + "TIMEOUT", env.int("LLM_TIMEOUT", 180)))),
     )
 
 
@@ -279,6 +315,7 @@ def load_settings(env_file: Path | None = None, overrides: dict[str, str] | None
         smtp_port=e.int("SMTP_PORT", 587),
         smtp_user=e.str("SMTP_USER"),
         smtp_password=e.str("SMTP_PASSWORD"),
+        smtp_require_tls=e.bool("SMTP_REQUIRE_TLS", True),
         email_min_severity=min_sev,
         email_max_per_hour=e.int("EMAIL_MAX_PER_HOUR", 6),
         email_on_start=e.bool("EMAIL_ON_START", True),
@@ -312,3 +349,5 @@ def apply_overrides(settings: Settings, overrides: dict[str, str]) -> None:
                 setattr(settings, k, max(lo, min(hi, int(v))))
             except ValueError:
                 pass
+    # the first ban must never be longer than the cap it escalates towards
+    settings.ban_base_minutes = min(settings.ban_base_minutes, settings.ban_max_minutes)

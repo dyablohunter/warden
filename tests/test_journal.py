@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from tests.helpers import make_db
+from warden import journal
 from warden.journal import ErrorTracker, FileTailer, entry_from_json, signature
 
 
@@ -48,6 +49,39 @@ class JournalTests(unittest.TestCase):
         with open(p, "w") as fh:
             fh.write("new\n")
         self.assertEqual([x[1] for x in t.read()], ["new"])
+
+    def test_a_log_that_appears_later_is_not_replayed(self):
+        d = tempfile.mkdtemp()
+        t = journal.FileTailer([os.path.join(d, "*.log")])
+        later = os.path.join(d, "vhost.log")
+        with open(later, "w") as fh:
+            fh.write("old traffic from hours ago\n")
+        self.assertEqual(list(t.read()), [], "existing content of a newly matched file was replayed")
+        with open(later, "a") as fh:
+            fh.write("live\n")
+        self.assertEqual([x[1] for x in t.read()], ["live"])
+
+    def test_an_oversized_line_does_not_stall_the_tailer(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "a.log")
+        open(p, "w").close()
+        t = journal.FileTailer([p])
+        with open(p, "w") as fh:
+            fh.write("x" * 500)  # no newline at all
+        self.assertEqual(list(t.read(max_bytes=100)), [])  # skipped, offset advanced
+        with open(p, "a") as fh:
+            fh.write("\nafter\n")
+        seen = []
+        for _ in range(10):  # each tick skips one window of the oversized line, then catches up
+            seen += [x[1] for x in t.read(max_bytes=100)]
+        self.assertIn("after", seen)
+
+    def test_attacker_user_names_collapse_to_one_signature(self):
+        a = journal.signature("sshd", "error: maximum authentication attempts exceeded for invalid user hunter2 from 1.2.3.4 port 1 ssh2")
+        b = journal.signature("sshd", "error: maximum authentication attempts exceeded for invalid user zzz9 from 5.6.7.8 port 2 ssh2")
+        self.assertEqual(a[0], b[0], (a, b))
+        c = journal.signature("sshd", "error: something else entirely")
+        self.assertNotEqual(a[0], c[0])
 
 
 if __name__ == "__main__":

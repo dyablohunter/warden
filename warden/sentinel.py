@@ -25,14 +25,23 @@ log = logging.getLogger("warden.sentinel")
 
 _IPV = r"[0-9a-fA-F:.]+"
 _IP = rf"(?P<ip>{_IPV})"
+# The user name is attacker-chosen and sshd logs it verbatim, so a login as
+# `x from 198.51.100.9 port 22` puts a second "from <ip> port <n>" into the line. sshd always
+# appends the *real* peer last, so every user field below is greedy (and re.S, in case the name
+# contains a newline): the right-most "from <ip> port <n>" is the one that gets banned.
+_FROM = r" from " + _IP + r" port \d+(?![\d])"
 SSH_PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("accepted", re.compile(r"^Accepted (?:password|publickey|keyboard-interactive/pam|hostbased|gssapi-with-mic) for (?P<user>\S+) from " + _IP)),
-    ("fail", re.compile(r"^Failed (?:password|publickey|keyboard-interactive/pam|none) for (?:invalid user )?(?P<user>\S+) from " + _IP)),
-    ("invalid", re.compile(r"^Invalid user (?P<user>\S*) from " + _IP)),
-    ("maxauth", re.compile(r"^(?:error: )?maximum authentication attempts exceeded for (?:invalid user )?(?P<user>\S+) from " + _IP)),
-    ("preauth", re.compile(r"^(?:Connection closed|Disconnected) by (?:authenticating|invalid) user (?P<user>\S*) " + _IP + r" port \d+ \[preauth\]")),
+    ("accepted", re.compile(r"^Accepted (?:password|publickey|keyboard-interactive/pam|hostbased|gssapi-with-mic) for (?P<user>.*)" + _FROM, re.S)),
+    ("fail", re.compile(r"^Failed (?:password|publickey|keyboard-interactive/pam|none) for (?:invalid user )?(?P<user>.*)" + _FROM, re.S)),
+    ("invalid", re.compile(r"^Invalid user (?P<user>.*)" + _FROM, re.S)),
+    ("maxauth", re.compile(r"^(?:error: )?maximum authentication attempts exceeded for (?:invalid user )?(?P<user>.*)" + _FROM, re.S)),
+    ("preauth", re.compile(r"^(?:Connection closed|Disconnected) by (?:authenticating|invalid) user (?P<user>.*) " + _IP + r" port \d+ \[preauth\]$", re.S)),
+    # these two carry no user name, so they need no anchoring — the IP is sshd's own field
     ("scan", re.compile(r"^(?:Did not receive identification string from " + _IP + r"|(?:error: )?kex_exchange_identification: .*|banner exchange: Connection from " + rf"(?P<ip2>{_IPV})" + r" port \d+: invalid format)")),
-    ("scan", re.compile(r"^(?:error: )?Protocol major versions differ.* from " + _IP)),
+    # sshd writes "differ for <ip> port <n>: <ours> vs. <theirs>". The peer's version string is
+    # attacker-controlled and sits to the RIGHT of the real IP, so this one must be anchored on
+    # the left instead: anything but the fixed prefix and sshd's own field is ignored.
+    ("scan", re.compile(r"^(?:error: )?Protocol major versions differ for " + _IP + r" port \d+")),
     ("scan", re.compile(r"^Unable to negotiate with " + _IP + r" port \d+: no matching")),
 ]
 SSH_WEIGHTS = {"fail": 1.0, "invalid": 1.0, "maxauth": 2.0, "preauth": 0.5, "scan": 0.5}
@@ -41,18 +50,22 @@ SSH_IDENTS = {"sshd", "sshd-session"}
 # Built-in "jails" for other network services: journald identifiers and/or log files, regex with (?P<ip>)
 AUTH_RULES: list[dict] = [
     {"name": "postgres", "idents": {"postgres", "postgresql"}, "files": ["/var/log/postgresql/*.log"], "patterns": [
+        # the host field comes first and is the server's own: the only line-local IP to trust
         re.compile(r'no pg_hba\.conf entry for host "(?P<ip>[^"]+)"'),
-        # client IP only appears if log_line_prefix contains %h/%r: require the failure, then take the first valid IP on the line
-        (re.compile(r"FATAL:\s+(?:password|md5|scram-sha-256|ident|ldap|pam) authentication failed"), None),
+        # "password authentication failed" carries no trustworthy IP at all: user and database
+        # names are client-chosen, may contain spaces, and log_line_prefix is admin-defined, so
+        # any IP on that line could have been typed by the attacker. It is attributed by process
+        # instead — see Sentinel.postgres_line.
     ]},
     {"name": "mysql", "idents": {"mysqld", "mariadbd", "mysql"}, "files": ["/var/log/mysql/error.log", "/var/log/mysql/mysql.log"], "patterns": [
-        re.compile(r"Access denied for user '[^']*'@'(?P<ip>[^']+)'"),
+        # greedy user part: the right-most @'<ip>' is the real peer
+        re.compile(r"Access denied for user '(?P<user>.*)'@'(?P<ip>[^']+)'", re.S),
     ]},
     {"name": "smtp", "idents": {"postfix/smtpd", "postfix/submission/smtpd", "postfix/smtps/smtpd"}, "files": [], "patterns": [
         re.compile(r"warning: \S+\[(?P<ip>[^\]]+)\]: SASL \S+ authentication failed"),
     ]},
     {"name": "imap", "idents": {"dovecot"}, "files": [], "patterns": [
-        re.compile(rf"auth failed.*?rip=(?P<ip>{_IPV})"),
+        re.compile(rf"auth failed.*rip=(?P<ip>{_IPV})", re.S),  # greedy: the last rip= is dovecot's own
     ]},
 ]
 
@@ -99,17 +112,18 @@ IP_CANDIDATE = re.compile(r"(?<![\w:.])((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{1,4}
 
 def match_auth_failure(rule: dict, line: str) -> str | None:
     for p in rule["patterns"]:
-        if isinstance(p, tuple):  # (required failure phrase, None): scan the line for the first valid IP
-            if p[0].search(line):
-                for cand in IP_CANDIDATE.findall(line):
-                    ip = _valid_ip(cand)
-                    if ip:
-                        return ip
-            continue
         m = p.search(line)
         if m:
             return _valid_ip(m.group("ip"))
     return None
+
+
+# PostgreSQL, with log_connections = on: each backend logs where it came from, then everything
+# else about that connection from the same process. journald records that PID from the kernel;
+# in a log file it is the [%p] of the default prefix, which precedes any client-chosen text.
+PG_AUTH_FAILED = re.compile(r"FATAL:\s+(?:password|md5|scram-sha-256|ident|ldap|pam|cert|radius|gss|sspi) authentication failed")
+PG_CONNECTION = re.compile(r"LOG:\s+connection received: host=(?P<ip>[0-9a-fA-F:.]+)(?: port=\d+)?\s*$")
+PG_FILE_PID = re.compile(r"\[(\d{1,9})\]")
 
 
 def parse_web_line(line: str) -> tuple[str, str, str, int, str] | None:
@@ -204,9 +218,12 @@ class Sentinel(threading.Thread):
         self.http_4xx = Window(60)
         self.http_auth = Window(600)
         self.http_exploit = Window(600)
+        # touched by both this thread and the journal thread, so always under self.lock
+        self.lock = threading.Lock()
         self.recent_bans: deque = deque()
         self.recently_banned: dict[str, float] = {}
         self.noted: dict[str, float] = {}  # dedupe for notable events
+        self.pg_conns: dict[str, tuple[str, float]] = {}  # postgres backend pid -> (client ip, seen)
         self.web = FileTailer(settings.web_access_logs)
         self.auth_files = FileTailer([f for r in AUTH_RULES for f in r["files"]])
         self.file_rule = {}
@@ -221,7 +238,10 @@ class Sentinel(threading.Thread):
             self.stream.start()
         while not self.stop_event.is_set():
             started = time.time()
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 — this thread must never die: it is the reflex layer
+                log.exception("sentinel tick failed")
             self.stop_event.wait(max(1.0, self.s.sentinel_interval - (time.time() - started)))
 
     def tick(self) -> None:
@@ -238,7 +258,10 @@ class Sentinel(threading.Thread):
         if now - self.last_gc > 300:
             for w in (self.auth, self.http_req, self.http_4xx, self.http_auth, self.http_exploit):
                 w.gc()
-            self.recently_banned = {k: v for k, v in self.recently_banned.items() if v > now}
+            with self.lock:  # the journal thread inserts into both of these
+                self.recently_banned = {k: v for k, v in self.recently_banned.items() if v > now}
+                self.noted = {k: v for k, v in self.noted.items() if v > now}
+                self.pg_conns = {k: v for k, v in self.pg_conns.items() if now - v[1] < 600}
             self.last_gc = now
         if now - self.last_persist > 600:
             self.db.kv_set("anomaly.baselines", json.dumps(self.anomaly.dump()))
@@ -252,29 +275,38 @@ class Sentinel(threading.Thread):
     # ── helpers ───────────────────────────────────────────────────────────
     def _ban(self, ip: str, reason: str, edge: bool = False) -> None:
         now = time.time()
-        if self.recently_banned.get(ip, 0) > now:
-            return
+        with self.lock:
+            # claim the IP before the slow part, so the sentinel and journal threads cannot both
+            # ban it and escalate its offence count twice
+            if self.recently_banned.get(ip, 0) > now:
+                return
+            self.recently_banned[ip] = now + 900
         ok, _ = self.bans.ban(ip, reason, "sentinel", severity="info", edge=edge)
-        self.recently_banned[ip] = now + (300 if ok else 900)
+        with self.lock:
+            self.recently_banned[ip] = now + (300 if ok else 900)
+            if ok:
+                self.recent_bans.append((now, reason.split(":")[0]))
         if ok:
-            self.recent_bans.append((now, reason.split(":")[0]))
             self._attack_wave(now)
 
     def _notable(self, key: str, kind: str, severity: str, details: str, ip: str | None = None, cooldown: int = 1800) -> None:
         now = time.time()
-        if self.noted.get(key, 0) > now:
-            return
-        self.noted[key] = now + cooldown
+        with self.lock:
+            if self.noted.get(key, 0) > now:
+                return
+            self.noted[key] = now + cooldown
         self.db.add_event("sentinel", kind, severity, details, ip=ip)
         self.wake()
 
     def _attack_wave(self, now: float) -> None:
-        while self.recent_bans and self.recent_bans[0][0] < now - 600:
-            self.recent_bans.popleft()
-        if len(self.recent_bans) >= self.s.attack_wave_bans:
-            kinds = Counter(k for _, k in self.recent_bans)
+        with self.lock:
+            while self.recent_bans and self.recent_bans[0][0] < now - 600:
+                self.recent_bans.popleft()
+            total = len(self.recent_bans)
+            kinds = Counter(k for _, k in self.recent_bans) if total >= self.s.attack_wave_bans else None
+        if kinds is not None:
             self._notable("attack_wave", "attack_wave", "high",
-                          f"{len(self.recent_bans)} IPs banned in 10 min ({dict(kinds.most_common(5))}). Sentinel is containing it; "
+                          f"{total} IPs banned in 10 min ({dict(kinds.most_common(5))}). Sentinel is containing it; "
                           f"review whether stronger measures are needed. {self.sampler.top_talkers()}")
 
     # ── journal (real time) ───────────────────────────────────────────────
@@ -288,6 +320,8 @@ class Sentinel(threading.Thread):
                 ip = match_auth_failure(rule, e["msg"])
                 if ip:
                     self.auth_failure(rule["name"], ip, e["msg"])
+                elif rule["name"] == "postgres":
+                    self.postgres_line(str(e.get("pid") or ""), e["msg"])
                 return
 
     def handle_ssh(self, msg: str, ts: float | None = None) -> None:
@@ -303,6 +337,8 @@ class Sentinel(threading.Thread):
                 self.db.add_event("sentinel", "ssh_login_new_ip", "medium", f"successful SSH login for '{user}' from new IP {ip}", ip=ip)
                 self.wake()
             return
+        if self.bans.is_protected(ip):
+            return  # an allowlisted/trusted host failing auth must not churn refused bans
         score = self.auth.add(f"ssh|{ip}", SSH_WEIGHTS.get(kind, 0), ts)
         if score >= self.s.ssh_max_failures:
             self.auth.reset(f"ssh|{ip}")
@@ -316,6 +352,25 @@ class Sentinel(threading.Thread):
             self.auth.reset(f"{service}|{ip}")
             self._ban(ip, f"{service} brute force: {n:.0f} failed logins in {self.s.ssh_window}s")
 
+    def postgres_line(self, pid: str, msg: str) -> None:
+        """Attribute a PostgreSQL auth failure to the IP its backend process connected from."""
+        if not pid:
+            return
+        if PG_AUTH_FAILED.search(msg):  # first: a crafted user name must not pass as a connection line
+            with self.lock:
+                ip = self.pg_conns.pop(pid, (None, 0.0))[0]
+            if ip:
+                self.auth_failure("postgres", ip, msg)
+            return
+        m = PG_CONNECTION.search(msg)
+        if m:
+            ip = _valid_ip(m.group("ip"))
+            if ip:
+                with self.lock:
+                    if len(self.pg_conns) > 20000:  # bounded even if nothing is ever matched
+                        self.pg_conns.clear()
+                    self.pg_conns[pid] = (ip, time.time())
+
     def check_auth_files(self) -> None:
         for path, line in self.auth_files.read():
             for rule in AUTH_RULES:
@@ -323,6 +378,9 @@ class Sentinel(threading.Thread):
                     ip = match_auth_failure(rule, line)
                     if ip:
                         self.auth_failure(rule["name"], ip, line)
+                    elif rule["name"] == "postgres":
+                        m = PG_FILE_PID.search(line)
+                        self.postgres_line(m.group(1) if m else "", line)
 
     # ── metrics, connection floods, anomalies ─────────────────────────────
     def check_metrics(self) -> None:

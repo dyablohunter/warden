@@ -200,8 +200,11 @@ class Store:
             (now(), source, kind, severity, ip, details[:4000], trigger_id),
         )
 
-    def pending_events(self, limit: int = 5000) -> list[dict]:
-        return self.q("SELECT * FROM events WHERE processed=0 ORDER BY ts LIMIT ?", (limit,))
+    def pending_events(self, limit: int = 5000, notable_only: bool = False) -> list[dict]:
+        """Unprocessed events, oldest first. `notable_only` skips `info`, which is what keeps a
+        flood of routine sentinel bans from pushing a `critical` event out of the LIMIT window."""
+        where = "processed=0" + (" AND severity<>'info'" if notable_only else "")
+        return self.q(f"SELECT * FROM events WHERE {where} ORDER BY ts LIMIT ?", (limit,))
 
     def mark_events(self, ids: list[int]) -> None:
         with self.lock:
@@ -356,7 +359,8 @@ class Store:
         )
 
     def emails_queued(self) -> list[dict]:
-        return self.q("SELECT * FROM emails WHERE sent=0 AND error='queued' ORDER BY id")
+        # 'queued' and 'queued (attempt N)': a digest that fails to send stays queued for the next one
+        return self.q("SELECT * FROM emails WHERE sent=0 AND error LIKE 'queued%' ORDER BY id")
 
     def emails_mark(self, ids: list[int], error: str | None) -> None:
         with self.lock:

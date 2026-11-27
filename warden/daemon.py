@@ -17,7 +17,7 @@ from warden.agent import Agent, AgentResult, Task
 from warden.config import apply_overrides, severity_rank
 from warden.db import Store
 from warden.firewall import TABLE, BanManager, Firewall, apply_sysctl_hardening
-from warden.journal import FIELDS, ErrorTracker
+from warden.journal import FIELDS, ErrorTracker, JournalStream
 from warden.llm import LLMError, build_provider
 from warden.metrics import Sampler
 from warden.notify import Mailer
@@ -29,8 +29,9 @@ log = logging.getLogger("warden")
 
 TRIAGE_DEBOUNCE = 45  # let related events accumulate
 TRIAGE_MIN_GAP = 300  # minimum seconds between triage runs (unless high/critical)
+TRIAGE_URGENT_GAP = 60  # floor even for high/critical: a stream of them must not run back to back
 MAX_SLEEP = 300
-DEFAULTS_VERSION = "2"  # bump when built-in routines/triggers change; untouched built-ins get upgraded
+DEFAULTS_VERSION = "3"  # bump when built-in routines/triggers change; untouched built-ins get upgraded
 RETIRED_ROUTINES = {"self_review", "hardening_audit"}  # merged into weekly_review
 
 
@@ -136,8 +137,15 @@ class Warden:
         if not r:
             raise KeyError(name)
         started = time.time()
-        sections = collect(r, self, started)
         interval = r["interval_minutes"] * 60
+        try:
+            sections = collect(r, self, started)
+        except Exception:  # noqa: BLE001
+            # Never leave next_run in the past: this job would then be picked every 30s and
+            # starve every other routine behind it.
+            log.exception("routine %s: collection failed", name)
+            self.db.routine_set(name, last_status="error", next_run=started + min(interval, 900))
+            return None
         if not force and not needs_llm(r, sections):
             self.db.routine_set(name, last_run=started, next_run=started + interval, last_status="quiet", last_outputs=outputs_for_storage(sections))
             log.info("routine %s: quiet (no gate fired), LLM not called", name)
@@ -159,7 +167,12 @@ class Warden:
 
     def run_onboarding(self) -> AgentResult | None:
         pseudo = {"name": "onboarding", "interval_minutes": 60, "collectors": ONBOARDING_COLLECTORS, "last_outputs": {}}
-        sections = collect(pseudo, self)
+        try:
+            sections = collect(pseudo, self)
+        except Exception:  # noqa: BLE001 — otherwise onboarding retries every 30s and blocks everything
+            log.exception("onboarding: collection failed")
+            self.db.kv_set("onboarding_retry", str(time.time() + 3600))
+            return None
         result = self._run_agent(Task("onboarding", "onboarding", prompts.onboarding_prompt(sections, self.db)))
         if result and not result.error:
             self.db.kv_set("onboarded", str(time.time()))
@@ -168,7 +181,9 @@ class Warden:
         return result
 
     def notable_pending(self) -> list[dict]:
-        return [e for e in self.db.pending_events() if e["severity"] != "info" and not (e["source"] or "").startswith("agent:")]
+        # queried with notable_only so thousands of `info` bans during an attack cannot hide a
+        # high/critical event behind the row limit
+        return [e for e in self.db.pending_events(notable_only=True) if not (e["source"] or "").startswith("agent:")]
 
     def run_events(self) -> AgentResult | None:
         pending = self.notable_pending()
@@ -189,8 +204,8 @@ class Warden:
 
     def route_incident_events(self) -> None:
         """Trigger events linked to an incident wake that incident's follow-up instead of a generic triage."""
-        for e in self.db.pending_events():
-            if not e["trigger_id"] or e["severity"] == "info":
+        for e in self.db.pending_events(notable_only=True):
+            if not e["trigger_id"]:
                 continue
             t = self.db.one("SELECT incident_id FROM triggers WHERE id=?", (e["trigger_id"],))
             inc = self.db.incident(t["incident_id"]) if t and t["incident_id"] else None
@@ -350,8 +365,38 @@ class Daemon(Warden):
             self.wake_event.wait(self.seconds_until_next())
             self.wake_event.clear()
 
+    def check_threads(self) -> None:
+        """The sentinel and journal threads are the whole reflex layer, and a dead one leaves a
+        live process that systemd will not restart. Nothing else notices, so this does."""
+        if not self.sentinel:
+            return
+        if not self.sentinel.is_alive():
+            log.error("sentinel thread died; restarting it")
+            self.db.add_event("daemon", "thread_died", "high",
+                              "The sentinel thread stopped and was restarted. Bans, triggers and anomaly "
+                              "detection were paused in the meantime; check the log for the traceback.")
+            # stop() first: the dead sentinel's JournalStream is a *separate*, still-running thread.
+            # Leaving it would give every journal entry two sets of handlers — two counters, two
+            # bans per threshold, and the offence count escalating twice as fast.
+            try:
+                self.sentinel.stop()
+            except Exception:  # noqa: BLE001
+                log.exception("could not stop the dead sentinel cleanly")
+            self.sentinel = Sentinel(self.s, self.db, self.bans, self.wake, sampler=self.sampler, tracker=self.tracker)
+            self.sentinel.start()
+            return
+        stream = self.sentinel.stream
+        if stream and not stream.is_alive() and not stream.stop_event.is_set():
+            log.error("journal thread died; restarting it")
+            self.db.add_event("daemon", "thread_died", "high",
+                              "The journald stream thread stopped and was restarted. Real-time SSH/DB/mail "
+                              "bans and log triggers were paused in the meantime.")
+            self.sentinel.stream = JournalStream(self.db, stream.handlers, stream.cursor_key)
+            self.sentinel.stream.start()
+
     def tick(self) -> bool:
         now = time.time()
+        self.check_threads()
         if now - self.last_housekeeping > 3600:
             self.housekeeping()
         self.mailer.flush_digest()
@@ -368,7 +413,8 @@ class Daemon(Warden):
             urgent = any(severity_rank(e["severity"]) >= severity_rank("high") for e in notable)
             oldest = min(e["ts"] for e in notable)
             last = float(self.db.kv_get("last_triage") or 0)
-            if (urgent or now - oldest >= TRIAGE_DEBOUNCE) and (urgent or now - last >= TRIAGE_MIN_GAP):
+            gap = TRIAGE_URGENT_GAP if urgent else TRIAGE_MIN_GAP
+            if (urgent or now - oldest >= TRIAGE_DEBOUNCE) and now - last >= gap:
                 self.run_events()
                 return True
 
@@ -399,7 +445,9 @@ class Daemon(Warden):
         pending = self.notable_pending()
         if pending:
             last = float(self.db.kv_get("last_triage") or 0)
-            cands.append(max(min(e["ts"] for e in pending) + TRIAGE_DEBOUNCE, last + TRIAGE_MIN_GAP))
+            urgent = any(severity_rank(e["severity"]) >= severity_rank("high") for e in pending)
+            gap = TRIAGE_URGENT_GAP if urgent else TRIAGE_MIN_GAP
+            cands.append(max(min(e["ts"] for e in pending) + TRIAGE_DEBOUNCE, last + gap))
         return max(1.0, min(cands) - now)
 
     def housekeeping(self) -> None:

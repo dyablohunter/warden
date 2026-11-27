@@ -12,10 +12,10 @@ import json
 import logging
 import random
 import time
-import urllib.error
-import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+
+from warden import net
 
 log = logging.getLogger("warden.llm")
 
@@ -66,31 +66,50 @@ def parse_arguments(raw) -> tuple[dict, str | None]:
 
 
 RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
-def post_json(url: str, headers: dict, payload: dict, timeout: int, retries: int = 4) -> dict:
+def post_json(url: str, headers: dict, payload: dict, timeout: int, allowed_hosts: set[str], retries: int = 4) -> dict:
+    """POST JSON to a pinned endpoint and return the parsed reply.
+
+    `allowed_hosts` is the provider's own host (LLMConfig.host). warden.net refuses any other host,
+    plain http off loopback, and every redirect, so the Authorization header cannot be replayed
+    somewhere else. Raises LLMError.
+    """
     body = json.dumps(payload).encode()
     hdrs = {"Content-Type": "application/json", "User-Agent": "warden-agent/0.1", **headers}
     last = ""
     for attempt in range(retries + 1):
-        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:2000]
-            last = f"HTTP {exc.code}: {detail}"
-            if exc.code not in RETRY_STATUS or attempt == retries:
+            resp = net.request(
+                "POST", url, allowed_hosts=allowed_hosts, headers=hdrs, body=body,
+                timeout=timeout, max_bytes=MAX_RESPONSE_BYTES,
+            )
+            if 300 <= resp.status < 400:
+                raise LLMError(
+                    f"HTTP {resp.status}: refused to follow a redirect to "
+                    f"{resp.header('location', '(no location)')[:200]!r}; the endpoint is pinned to "
+                    f"{', '.join(sorted(allowed_hosts))}"
+                )
+            if resp.status >= 400:
+                last = f"HTTP {resp.status}: {resp.text(500)}"
+                if resp.status not in RETRY_STATUS or attempt == retries:
+                    raise LLMError(last) from None
+                wait = _retry_after(resp.header("retry-after")) or _backoff(attempt)
+            else:
+                return resp.json()
+        except net.NetError as exc:
+            last = str(exc)
+            if exc.permanent or attempt == retries:
                 raise LLMError(last) from None
-            wait = _retry_after(exc.headers.get("Retry-After")) or min(60, 2 ** attempt * 2 + random.random())
-        except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as exc:
-            last = f"{type(exc).__name__}: {exc}"
-            if attempt == retries or "CERTIFICATE_VERIFY_FAILED" in last:
-                raise LLMError(last) from None
-            wait = min(60, 2 ** attempt * 2 + random.random())
+            wait = _backoff(attempt)
         log.warning("LLM request failed (%s), retry %d/%d in %.0fs", last[:200], attempt + 1, retries, wait)
         time.sleep(wait)
     raise LLMError(last)
+
+
+def _backoff(attempt: int) -> float:
+    return min(60.0, 2 ** attempt * 2 + random.random())
 
 
 def _retry_after(v: str | None) -> float | None:

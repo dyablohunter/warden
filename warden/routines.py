@@ -113,7 +113,10 @@ DEFAULT_ROUTINES: list[dict] = [
             _c("login_users", "awk -F: '$7 !~ /(nologin|false|sync|halt|shutdown)$/ {print $1, $3, $6, $7}' /etc/passwd"),
             _c("password_status", "passwd -S -a 2>/dev/null | awk '$2 != \"L\" {print $1, $2}'"),
             _c("sudoers", "grep -rhv -E '^[[:space:]]*(#|$)' /etc/sudoers /etc/sudoers.d/ 2>/dev/null"),
-            _c("authorized_keys", "find /root /home -maxdepth 3 -name authorized_keys -type f 2>/dev/null | xargs -r grep -H -o -E '[^ ]+ [^ ]+$'"),
+            # explicit paths, not `find … | xargs grep`: a command that prints file *contents* must
+            # name the files, so the credential guard can see what it is about to read
+            _c("authorized_keys", "grep -H -o -E '[^ ]+ [^ ]+$' /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 "
+                                  "/home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2 2>/dev/null || true"),
             _c("cron", "grep -hv -E '^[[:space:]]*(#|$)' /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* 2>/dev/null; ls /etc/cron.hourly /etc/cron.daily 2>/dev/null"),
             _c("enabled_units", "systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print $1}'"),
             _c("suid_sgid", "find / -xdev -perm /6000 -type f 2>/dev/null | sort", timeout=180),
@@ -223,7 +226,7 @@ def validate_routine(r: dict, existing: dict | None) -> tuple[dict | None, str |
                 if cmd not in INTERNAL:
                     return None, f"unknown internal collector {cmd}; available: {sorted(INTERNAL)}"
             else:
-                v = safety.is_read_only(_probe_command(cmd))
+                v = safety.safe_unattended(_probe_command(cmd))
                 if not v.allowed:
                     return None, f"collector {cname!r} must be read-only: {v.reason}"
             cols.append({"name": cname, "command": cmd, "gate": gate, "timeout": max(5, min(900, int(c.get("timeout", 60))))})
@@ -510,7 +513,7 @@ def run_collector(c: dict, ctx, since: float) -> str:
         except Exception as exc:  # noqa: BLE001
             return f"internal collector error: {exc}"
     cmd = cmd.replace("{since}", f"@{int(since)}")
-    v = safety.is_read_only(cmd)  # defence in depth: validated on save, re-checked before running
+    v = safety.safe_unattended(cmd)  # defence in depth: validated on save, re-checked before running
     if not v.allowed:
         return f"SKIPPED: not read-only ({v.reason})"
     res = util.run(cmd, timeout=c.get("timeout", 60))

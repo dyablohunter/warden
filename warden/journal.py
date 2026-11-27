@@ -38,9 +38,16 @@ def entry_from_json(line: str) -> dict | None:
         "prio": prio,
         "transport": e.get("_TRANSPORT") or "",
         "pid": e.get("_PID") or "",
-        "ts": int(e.get("__REALTIME_TIMESTAMP", "0") or 0) / 1e6 or time.time(),
+        "ts": _ts(e.get("__REALTIME_TIMESTAMP")),
         "cursor": e.get("__CURSOR"),
     }
+
+
+def _ts(raw) -> float:
+    try:
+        return int(raw or 0) / 1e6 or time.time()
+    except (TypeError, ValueError):
+        return time.time()
 
 
 class JournalStream(threading.Thread):
@@ -61,20 +68,40 @@ class JournalStream(threading.Thread):
     def run(self) -> None:
         backoff = 2
         while not self.stop_event.is_set():
-            cursor = self.db.kv_get(self.cursor_key)
-            args = ["journalctl", "-f", "-o", "json", "--no-pager", f"--output-fields={FIELDS}"]
-            args += ["--after-cursor", cursor] if cursor else ["-n", "0"]
+            # Nothing in here may be allowed to escape: this thread is what bans brute force in
+            # real time, and a dead thread leaves a live process that systemd will not restart.
             try:
-                self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=dict(SAFE_ENV), text=True, bufsize=1)
-            except OSError as exc:
-                log.error("cannot start journalctl: %s", exc)
-                self.stop_event.wait(60)
-                continue
-            log.info("journal stream started (%s)", "resuming" if cursor else "from now")
-            last_save = time.time()
-            last_cursor = None
+                started = time.time()
+                self._stream_once()
+                if time.time() - started > 300:
+                    backoff = 2  # the stream was healthy for a while; start over from a short wait
+            except Exception:  # noqa: BLE001
+                log.exception("journal stream failed")
+            if not self.stop_event.is_set():
+                log.warning("journal stream ended; restarting in %ss", backoff)
+                self.stop_event.wait(backoff)
+                backoff = min(60, backoff * 2)
+
+    def _stream_once(self) -> None:
+        cursor = self.db.kv_get(self.cursor_key)
+        args = ["journalctl", "-f", "-o", "json", "--no-pager", f"--output-fields={FIELDS}"]
+        args += ["--after-cursor", cursor] if cursor else ["-n", "0"]
+        try:
+            self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=dict(SAFE_ENV), text=True, bufsize=1)
+        except OSError as exc:
+            log.error("cannot start journalctl: %s", exc)
+            self.stop_event.wait(60)
+            return
+        log.info("journal stream started (%s)", "resuming" if cursor else "from now")
+        last_save = time.time()
+        last_cursor = None
+        try:
             for line in self.proc.stdout:
-                e = entry_from_json(line)
+                try:
+                    e = entry_from_json(line)
+                except Exception:  # noqa: BLE001 — a malformed entry must not end the stream
+                    log.exception("could not parse a journal entry")
+                    continue
                 if not e:
                     continue
                 last_cursor = e["cursor"] or last_cursor
@@ -85,16 +112,19 @@ class JournalStream(threading.Thread):
                     except Exception:  # noqa: BLE001 — one bad handler must not stop the stream
                         log.exception("journal handler failed")
                 if time.time() - last_save > 10 and last_cursor:
-                    self.db.kv_set(self.cursor_key, last_cursor)
+                    self._save_cursor(last_cursor)
                     last_save = time.time()
                 if self.stop_event.is_set():
                     break
+        finally:
             if last_cursor:
-                self.db.kv_set(self.cursor_key, last_cursor)
-            if not self.stop_event.is_set():
-                log.warning("journal stream ended; restarting in %ss", backoff)
-                self.stop_event.wait(backoff)
-                backoff = min(60, backoff * 2)
+                self._save_cursor(last_cursor)
+
+    def _save_cursor(self, cursor: str) -> None:
+        try:
+            self.db.kv_set(self.cursor_key, cursor)
+        except Exception:  # noqa: BLE001 — a locked or full database must not kill the stream
+            log.exception("could not save the journal cursor")
 
 
 class FileTailer:
@@ -102,6 +132,7 @@ class FileTailer:
 
     def __init__(self, patterns: list[str], from_end: bool = True):
         self.patterns = patterns
+        self.from_end = from_end
         self.offsets: dict[str, tuple[int, int]] = {}
         if from_end:  # don't punish history on start
             for f in self.files():
@@ -124,7 +155,14 @@ class FileTailer:
                 st = os.stat(f)
             except OSError:
                 continue
-            ino, off = self.offsets.get(f, (st.st_ino, 0))
+            if f not in self.offsets:
+                # A path the glob only started matching now (a new vhost log, a late mount). Its
+                # existing content is history, not live traffic, and replaying it would ban on
+                # requests from hours ago. Rotation is a *known* path and is handled below.
+                self.offsets[f] = (st.st_ino, st.st_size if self.from_end else 0)
+                if self.from_end:
+                    continue
+            ino, off = self.offsets[f]
             if ino != st.st_ino or st.st_size < off:
                 off = 0
             if st.st_size == off:
@@ -137,6 +175,12 @@ class FileTailer:
             except OSError:
                 continue
             end = chunk.rfind(b"\n") + 1
+            if end == 0 and len(chunk) >= max_bytes:
+                # a single "line" longer than the whole read window: skip it, or the offset would
+                # never advance and nothing after it would ever be read
+                self.offsets[f] = (st.st_ino, off + len(chunk))
+                log.warning("%s: skipping an oversized log line (>%d bytes)", f, max_bytes)
+                continue
             self.offsets[f] = (st.st_ino, off + end)
             for raw in chunk[:end].splitlines():
                 yield f, raw.decode("utf-8", "replace")
@@ -144,6 +188,10 @@ class FileTailer:
 
 # ── error signatures ───────────────────────────────────────────────────────
 _NORM = [
+    # User names are attacker-chosen (sshd logs them verbatim). Without this every made-up name
+    # mints a brand-new "never seen before" error signature and wakes the LLM every 30 minutes.
+    (re.compile(r"\buser[=\s]+\S+"), "user <user>"),
+    (re.compile(r"\bfor\s+\S+\s+from\b"), "for <user> from"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<uuid>"),
     (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<hex>"),
     (re.compile(r"\b[0-9a-fA-F]{12,}\b"), "<hex>"),

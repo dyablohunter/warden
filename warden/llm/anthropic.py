@@ -58,7 +58,7 @@ class AnthropicProvider(Provider):
         if tools:
             payload["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
         headers = {"x-api-key": self.cfg.api_key, "anthropic-version": "2023-06-01"}
-        data = post_json(self.cfg.base_url + "/v1/messages", headers, payload, self.cfg.timeout)
+        data = post_json(self.cfg.base_url + "/v1/messages", headers, payload, self.cfg.timeout, self.cfg.allowed_hosts)
         return self.parse_response(data)
 
     @staticmethod

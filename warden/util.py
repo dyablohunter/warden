@@ -40,6 +40,9 @@ class CmdResult:
         return "\n".join(parts)
 
 
+COMMAND_CWD = "/"
+
+
 def run(cmd: str | list[str], timeout: float = 60, input_text: str | None = None) -> CmdResult:
     """Run a command (string -> bash -c) with a hard timeout that kills the whole process group."""
     argv = ["/bin/bash", "-o", "pipefail", "-c", cmd] if isinstance(cmd, str) else cmd
@@ -53,6 +56,9 @@ def run(cmd: str | list[str], timeout: float = 60, input_text: str | None = None
             stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
+            # never inside the daemon's own WorkingDirectory (/opt/warden): a relative path in an
+            # agent command must not be able to land in Warden's code. safety.COMMAND_CWD matches.
+            cwd=COMMAND_CWD if os.path.isdir(COMMAND_CWD) else None,
         )
     except OSError as exc:
         return CmdResult(127, "", str(exc), duration=time.monotonic() - start)
@@ -65,7 +71,19 @@ def run(cmd: str | list[str], timeout: float = 60, input_text: str | None = None
             os.killpg(proc.pid, signal.SIGKILL)
         except (OSError, AttributeError):
             proc.kill()
-        out, err = proc.communicate()
+        try:
+            # a grandchild that left the process group (setsid, a daemonising init script) can
+            # still hold the pipes open. Never wait for it for ever: this runs on the main and
+            # sentinel threads, and a hang there would stop Warden without killing the process.
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                try:
+                    if pipe:
+                        pipe.close()
+                except OSError:
+                    pass
+            out, err = b"", b"(timed out; output abandoned because a detached child still held the pipes)"
     return CmdResult(
         code=proc.returncode if proc.returncode is not None else -1,
         stdout=out.decode("utf-8", "replace"),

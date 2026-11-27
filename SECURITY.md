@@ -19,6 +19,7 @@ We aim to acknowledge reports within a few days and to fix confirmed issues befo
 - **Denylist / read-only classifier bypasses:** a command that `safety.check_command` or `safety.is_read_only` wrongly allows.
 - **Prompt injection that leads to action:** attacker-controlled data (logs, HTTP requests, usernames, process names) that makes the agent run commands, unban IPs, change configs, or email or exfiltrate data.
 - **Secret exposure:** ways for the agent to read the Warden env file, private keys, password hashes or application `.env` files and send them to the LLM provider.
+- **Endpoint pin bypasses:** any way to make Warden send a request — above all one carrying the API key — to a host other than the configured provider's, or over anything but verified https (see `warden/net.py`). Redirects, proxy environment variables, a tampered `LLM_BASE_URL` and shell writes to `/etc/warden/` are all meant to be closed off.
 - **Self-DoS:** ways to get Warden to ban protected addresses (the operator, Cloudflare, its own IPs) or to lock the operator out.
 - **Resource exhaustion:** inputs that make Warden's storage, memory or LLM spend grow without bound.
 
