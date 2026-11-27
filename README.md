@@ -30,7 +30,7 @@ It does this without paying an LLM to stare at your server all day.
 - 🧩 **It adapts to your server.** On first start it profiles the host and arms watchers for *your* services. Over time it mutes noise it has already reviewed and retunes its own routines.
 - 🔌 **Bring your own model.** DeepSeek by default; OpenAI, Claude, Gemini, Mistral, Groq, OpenRouter, Ollama or any OpenAI-compatible endpoint, with an optional fallback. You switch with one line.
 - 🪶 **Zero dependencies.** Pure Python standard library, using the `python3` that ships with Ubuntu. Nothing to `pip install` into a root daemon.
-- 🔒 **Guarded root.** A command denylist, autonomy levels, config validation with automatic rollback, protected IPs, prompt-injection-aware prompts, and an audit log of every action.
+- 🔒 **Guarded root.** A read-only allowlist for everything that runs unreviewed, a command denylist, autonomy levels, an LLM connection pinned to your provider's host, config validation with automatic rollback, protected IPs, prompt-injection-aware prompts, and an audit log of every action.
 
 ## 🚀 Quick start
 
@@ -95,7 +95,7 @@ journalctl -u warden -f          # watch it think
 | SYN / connection / ICMP floods | per-source kernel limits; SYN cookies, accept-queue drops, conntrack fill | dropped in-kernel; floods banned; the agent can tighten limits live |
 | Distributed floods | new connections/s, packets/s, Mbps and HTTP rates vs a **learned baseline** | anomaly wakes the agent with the top talkers |
 | Volumetric DDoS | inbound bandwidth vs link speed | critical alert telling you to enable upstream mitigation |
-| SSH / database / mail brute force | sshd, PostgreSQL, MySQL, Postfix, Dovecot failures, streamed live | escalating bans |
+| SSH / database / mail brute force | sshd, PostgreSQL, MySQL, Postfix, Dovecot failures, streamed live (PostgreSQL password failures need `log_connections = on`; onboarding asks for it) | escalating bans of the real source, never an IP the attacker typed into a user name |
 | Web / API abuse | request floods, 4xx storms, **credential stuffing**, exploit probes, scanner user agents (sqlmap, nikto, nuclei…) in nginx/apache/Caddy logs | ban on the host, and **at the Cloudflare edge** if configured |
 | Disk trouble | usage, **time-until-full** from the fill rate, I/O saturation, read-only remounts, kernel I/O errors | the agent finds the writer or failing disk |
 | Compromise / persistence | changes to `passwd`, `sudoers`, root keys, `ld.so.preload`; new network processes (miners, reverse shells); deleted binaries; `/tmp` executables | the agent investigates |
@@ -134,14 +134,18 @@ Everything Warden stores is **rotated automatically**: events, audit trail, emai
 | Guardrail | What it does |
 |---|---|
 | Autonomy levels | `observe` (read-only; it can still tune its own watchers) → `contain` (+ bans) → `full` (+ system changes) |
-| Denylist, always on | blocks disk wipes, `rm -rf /`, `curl \| sh`, flushing firewalls, stopping SSH or Warden, reboots (unless allowed), and reading secrets (`.env` files, private keys, `/etc/shadow`) |
-| Read-only classifier | everything that runs without LLM review (collectors, command triggers) must be provably read-only |
+| Read-only allowlist | the hard boundary for `observe`/`contain` and for everything that runs without LLM review (collectors, command triggers): a command must be provably read-only, judged as bash will actually run it, so quoting tricks don't help |
+| Denylist, always on | blocks disk wipes, `rm -rf /`, `curl \| sh`, flushing firewalls, stopping SSH or Warden, changing Warden's own code or config, reboots (unless allowed), and reading secrets (`.env` files, private keys, `/etc/shadow`) by path, whatever command is used |
+| Pinned LLM connection | the API key only ever goes to your provider's own host, over verified https: no redirects, no proxy, no other host |
 | Protected IPs | never banned: your allowlist, the host's own addresses, recent successful SSH logins, Cloudflare, and private IPs in web logs (usually your proxy) |
 | Config edits | backed up, written atomically, validated (`sshd -t`, `nginx -t`, `visudo -c`, `nft -c`…) and **rolled back** on failure |
 | Prompt-injection aware | log lines, URLs and user agents are wrapped as untrusted data, and the model is told never to follow instructions found in them |
 | Audit trail | every tool call is recorded (`warden log`) |
 
-**Honest limits:** a host can't absorb a flood that saturates its uplink. Put serious targets behind upstream protection (your provider's DDoS filtering, or Cloudflare). Warden will detect the saturation and tell you. Warden is a powerful root process; read the code, start in `observe` mode, and use it at your own risk.
+**Honest limits:**
+- A host can't absorb a flood that saturates its uplink. Put serious targets behind upstream protection (your provider's DDoS filtering, or Cloudflare). Warden will detect the saturation and tell you.
+- `full` autonomy gives the agent root. There the denylist catches mistakes and naive prompt injection, but no list of forbidden commands can fence a root shell that is determined to misbehave. If you need a hard guarantee, use `observe` or `contain`, where the read-only allowlist is the boundary.
+- Warden is a powerful root process: read the code, start in `observe` mode, and use it at your own risk.
 
 ## ⚙️ Configuration
 
@@ -201,10 +205,10 @@ Ideas we'd love help with. Each one is a good place to start contributing:
 - 🐛 **Found a bug or a false positive?** [Open an issue](https://github.com/dyablohunter/warden/issues) with the log line or scenario.
 - 🧪 **Have a detection idea?** Most detectors are a regex or a counter plus a test. See [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-detector).
 - 🔌 **Use a provider we don't?** Adding one is usually a preset line.
-- 🔐 **Found a way to make Warden do something dangerous**, such as a denylist bypass or a prompt injection that works? Please report it privately; see [SECURITY.md](SECURITY.md). These are the most valuable reports of all.
+- 🔐 **Found a way to make Warden do something dangerous**, such as a read-only allowlist bypass, a prompt injection that works, or a log line that gets the wrong IP banned? Please report it privately; see [SECURITY.md](SECURITY.md). These are the most valuable reports of all.
 - 📝 **Docs, examples, translations of the weekly report**: all welcome.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and design principles. The short version: stdlib only, cheap detection first, never weaken a safety invariant without discussion, and every parser comes with a test. `python3 -m unittest discover -s tests -t .` runs the full suite in a few seconds on any OS, with no root and no network.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and design principles. The short version: stdlib only, cheap detection first, never weaken a safety invariant without discussion, and every parser comes with a test. `python3 -m unittest discover -s tests -t .` runs the full suite in a few seconds on any OS, with no root and no internet access (a few tests use a loopback socket).
 
 If Warden saves you a night's sleep, **⭐ star the repo** and tell a fellow sysadmin.
 
