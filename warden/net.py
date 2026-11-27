@@ -153,11 +153,20 @@ def request(
     replayed to another host. `follow_same_host` allows that many hops, and only to a URL that
     still passes the same pin (used for plain public downloads, never for an authenticated call).
     """
+    origin = None
     for _ in range(max(0, follow_same_host)):
         resp = _request_once(method, url, allowed_hosts, headers, body, timeout, max_bytes)
         if not 300 <= resp.status < 400 or not resp.header("location"):
             return resp
+        if origin is None:
+            origin = check_url(url, allowed_hosts)[:3]
         url = urllib.parse.urljoin(url, resp.header("location"))
+        try:
+            hop = check_url(url, allowed_hosts)[:3]
+        except ValueError as exc:
+            raise NetError(f"refused redirect: {exc}", permanent=True) from None
+        if hop != origin:  # same host is not enough: no downgrade to http, no other port
+            raise NetError(f"refused redirect from {origin} to {hop}", permanent=True)
     return _request_once(method, url, allowed_hosts, headers, body, timeout, max_bytes)
 
 
@@ -181,13 +190,24 @@ def _request_once(
     if body is not None:
         hdrs.setdefault("Content-Length", str(len(body)))
     for k, v in hdrs.items():
-        if not isinstance(v, str) or "\n" in v or "\r" in v:
+        if not isinstance(k, str) or not re.match(r"^[A-Za-z0-9-]+$", k):
+            raise NetError(f"illegal header name {k!r}", permanent=True)
+        if not isinstance(v, str) or "\n" in v or "\r" in v or "\x00" in v:
             raise NetError(f"illegal value for header {k!r}", permanent=True)
 
     if scheme == "https":
         conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout, context=tls_context())
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        # Plain http is only for loopback, and "localhost" is just a name: an edited /etc/hosts
+        # could point it anywhere. Resolve it, insist on loopback, and connect to that address.
+        try:
+            addrs = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        except socket.gaierror as exc:
+            raise NetError(f"cannot resolve {host}: {exc}") from None
+        if not addrs or not all(ipaddress.ip_address(a.split("%")[0]).is_loopback for a in addrs):
+            raise NetError(f"{host} resolves to {sorted(addrs)}, not only loopback; refusing plain http", permanent=True)
+        hdrs.setdefault("Host", host if port == 80 else f"{host}:{port}")
+        conn = http.client.HTTPConnection(sorted(addrs)[0], port, timeout=timeout)
     try:
         conn.request(method, path, body=body, headers=hdrs)
         resp = conn.getresponse()

@@ -226,7 +226,7 @@ def validate_routine(r: dict, existing: dict | None) -> tuple[dict | None, str |
                 if cmd not in INTERNAL:
                     return None, f"unknown internal collector {cmd}; available: {sorted(INTERNAL)}"
             else:
-                v = safety.is_read_only(_probe_command(cmd))
+                v = safety.safe_unattended(_probe_command(cmd))
                 if not v.allowed:
                     return None, f"collector {cname!r} must be read-only: {v.reason}"
             cols.append({"name": cname, "command": cmd, "gate": gate, "timeout": max(5, min(900, int(c.get("timeout", 60))))})
@@ -513,7 +513,7 @@ def run_collector(c: dict, ctx, since: float) -> str:
         except Exception as exc:  # noqa: BLE001
             return f"internal collector error: {exc}"
     cmd = cmd.replace("{since}", f"@{int(since)}")
-    v = safety.is_read_only(cmd)  # defence in depth: validated on save, re-checked before running
+    v = safety.safe_unattended(cmd)  # defence in depth: validated on save, re-checked before running
     if not v.allowed:
         return f"SKIPPED: not read-only ({v.reason})"
     res = util.run(cmd, timeout=c.get("timeout", 60))

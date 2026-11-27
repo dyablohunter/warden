@@ -147,11 +147,16 @@ class CloudflareEdge:
 
     def __init__(self, token: str = "", account_id: str = "", zone_id: str = ""):
         self.token = token
-        ident = account_id or zone_id
-        if ident and not _RULE_ID_RE.match(ident):
-            log.error("ignoring malformed Cloudflare account/zone id %r", ident[:32])
-            ident = ""
-        self.scope = (f"accounts/{ident}" if account_id else f"zones/{ident}") if ident else ""
+        self.scope = ""
+        # the ids go into the URL path, so only [A-Za-z0-9_-] is accepted; an account id wins
+        # over a zone id, but a malformed account id must not hide a valid zone id
+        for kind, ident in (("accounts", account_id), ("zones", zone_id)):
+            if not ident:
+                continue
+            if _RULE_ID_RE.match(ident):
+                self.scope = f"{kind}/{ident}"
+                break
+            log.error("ignoring malformed Cloudflare %s id %r", kind[:-1], ident[:32])
 
     @property
     def enabled(self) -> bool:

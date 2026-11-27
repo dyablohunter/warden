@@ -55,6 +55,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.server.seen.append((self.path, dict(self.headers)))
         if self.path == "/redirect":
             self._reply(302, b"", [("Location", "https://evil.example/steal")])
+        elif self.path == "/other-port":
+            self._reply(302, b"", [("Location", "http://127.0.0.1:1/x")])
+        elif self.path == "/same":
+            self._reply(302, b"", [("Location", "/v1")])
         elif self.path == "/big":
             self._reply(200, b"x" * 5000)
         elif self.path == "/notjson":
@@ -124,6 +128,29 @@ class LiveServerTests(unittest.TestCase):
         # even when hops are allowed, the target must still pass the pin
         with self.assertRaises(net.NetError):
             net.request("GET", self.base + "/redirect", allowed_hosts=self.hosts, timeout=5, follow_same_host=2)
+
+    def test_same_host_redirect_keeps_scheme_and_port(self):
+        r = net.request("GET", self.base + "/same", allowed_hosts=self.hosts, timeout=5, follow_same_host=2)
+        self.assertEqual(r.status, 200)
+        with self.assertRaises(net.NetError) as cm:
+            net.request("GET", self.base + "/other-port", allowed_hosts=self.hosts, timeout=5, follow_same_host=2)
+        self.assertIn("refused redirect", str(cm.exception))
+
+    def test_plain_http_requires_a_name_that_really_is_loopback(self):
+        """`localhost` is only a name: if /etc/hosts sends it elsewhere, plain http is refused."""
+        real = net.socket.getaddrinfo
+        net.socket.getaddrinfo = lambda host, port, *a, **k: [(2, 1, 6, "", ("203.0.113.9", port))]
+        try:
+            with self.assertRaises(net.NetError) as cm:
+                net.request("POST", "http://localhost:11434/v1", allowed_hosts={"localhost"}, body=b"{}", timeout=5)
+            self.assertIn("loopback", str(cm.exception))
+        finally:
+            net.socket.getaddrinfo = real
+
+    def test_bad_header_names_are_refused(self):
+        for name in ("X-Bad\r\nInjected", "X Bad", "X:Bad"):
+            with self.subTest(name=name), self.assertRaises(net.NetError):
+                net.request("POST", self.base + "/v1", allowed_hosts=self.hosts, headers={name: "v"}, body=b"{}", timeout=5)
 
     def test_proxy_environment_is_ignored(self):
         """urllib would route through HTTP(S)_PROXY — and hand the API key to it. We must not."""

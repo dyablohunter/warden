@@ -112,7 +112,7 @@ def validate(t: dict) -> tuple[dict | None, str | None]:
             spec["arg"] = str(spec["arg"])
     elif kind == "command":
         cmd = str(spec.get("command", "")).strip()
-        v = safety.is_read_only(cmd)
+        v = safety.safe_unattended(cmd)  # runs unreviewed, even from test_trigger
         if not v.allowed:
             return None, f"command triggers must be read-only: {v.reason}"
         fire_on = spec.get("fire_on", "exit_nonzero")

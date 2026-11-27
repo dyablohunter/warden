@@ -40,6 +40,9 @@ class CmdResult:
         return "\n".join(parts)
 
 
+COMMAND_CWD = "/"
+
+
 def run(cmd: str | list[str], timeout: float = 60, input_text: str | None = None) -> CmdResult:
     """Run a command (string -> bash -c) with a hard timeout that kills the whole process group."""
     argv = ["/bin/bash", "-o", "pipefail", "-c", cmd] if isinstance(cmd, str) else cmd
@@ -53,6 +56,9 @@ def run(cmd: str | list[str], timeout: float = 60, input_text: str | None = None
             stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
+            # never inside the daemon's own WorkingDirectory (/opt/warden): a relative path in an
+            # agent command must not be able to land in Warden's code. safety.COMMAND_CWD matches.
+            cwd=COMMAND_CWD if os.path.isdir(COMMAND_CWD) else None,
         )
     except OSError as exc:
         return CmdResult(127, "", str(exc), duration=time.monotonic() - start)

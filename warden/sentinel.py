@@ -50,10 +50,12 @@ SSH_IDENTS = {"sshd", "sshd-session"}
 # Built-in "jails" for other network services: journald identifiers and/or log files, regex with (?P<ip>)
 AUTH_RULES: list[dict] = [
     {"name": "postgres", "idents": {"postgres", "postgresql"}, "files": ["/var/log/postgresql/*.log"], "patterns": [
+        # the host field comes first and is the server's own: the only line-local IP to trust
         re.compile(r'no pg_hba\.conf entry for host "(?P<ip>[^"]+)"'),
-        # the client IP only appears if log_line_prefix contains %h/%r, i.e. *before* the message.
-        # Only the prefix is searched: a user name such as `bob from 198.51.100.9` must not count.
-        (re.compile(r"FATAL:\s+(?:password|md5|scram-sha-256|ident|ldap|pam) authentication failed"), None),
+        # "password authentication failed" carries no trustworthy IP at all: user and database
+        # names are client-chosen, may contain spaces, and log_line_prefix is admin-defined, so
+        # any IP on that line could have been typed by the attacker. It is attributed by process
+        # instead — see Sentinel.postgres_line.
     ]},
     {"name": "mysql", "idents": {"mysqld", "mariadbd", "mysql"}, "files": ["/var/log/mysql/error.log", "/var/log/mysql/mysql.log"], "patterns": [
         # greedy user part: the right-most @'<ip>' is the real peer
@@ -110,24 +112,18 @@ IP_CANDIDATE = re.compile(r"(?<![\w:.])((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{1,4}
 
 def match_auth_failure(rule: dict, line: str) -> str | None:
     for p in rule["patterns"]:
-        if isinstance(p, tuple):  # (required failure phrase, None): the IP is in the log_line_prefix
-            m = p[0].search(line)
-            if m:
-                # Only the log_line_prefix, never the message: the message holds the attacker's
-                # user name. The prefix itself can hold one too (%u@%d comes before %h), so take
-                # the LAST candidate and skip anything written as `<name>@<db>`.
-                found = None
-                for cand in IP_CANDIDATE.finditer(line[: m.start()]):
-                    if line[cand.end():cand.end() + 1] == "@":
-                        continue  # that is a user name, not the host
-                    found = _valid_ip(cand.group(1)) or found
-                if found:
-                    return found
-            continue
         m = p.search(line)
         if m:
             return _valid_ip(m.group("ip"))
     return None
+
+
+# PostgreSQL, with log_connections = on: each backend logs where it came from, then everything
+# else about that connection from the same process. journald records that PID from the kernel;
+# in a log file it is the [%p] of the default prefix, which precedes any client-chosen text.
+PG_AUTH_FAILED = re.compile(r"FATAL:\s+(?:password|md5|scram-sha-256|ident|ldap|pam|cert|radius|gss|sspi) authentication failed")
+PG_CONNECTION = re.compile(r"LOG:\s+connection received: host=(?P<ip>[0-9a-fA-F:.]+)(?: port=\d+)?\s*$")
+PG_FILE_PID = re.compile(r"\[(\d{1,9})\]")
 
 
 def parse_web_line(line: str) -> tuple[str, str, str, int, str] | None:
@@ -227,6 +223,7 @@ class Sentinel(threading.Thread):
         self.recent_bans: deque = deque()
         self.recently_banned: dict[str, float] = {}
         self.noted: dict[str, float] = {}  # dedupe for notable events
+        self.pg_conns: dict[str, tuple[str, float]] = {}  # postgres backend pid -> (client ip, seen)
         self.web = FileTailer(settings.web_access_logs)
         self.auth_files = FileTailer([f for r in AUTH_RULES for f in r["files"]])
         self.file_rule = {}
@@ -264,6 +261,7 @@ class Sentinel(threading.Thread):
             with self.lock:  # the journal thread inserts into both of these
                 self.recently_banned = {k: v for k, v in self.recently_banned.items() if v > now}
                 self.noted = {k: v for k, v in self.noted.items() if v > now}
+                self.pg_conns = {k: v for k, v in self.pg_conns.items() if now - v[1] < 600}
             self.last_gc = now
         if now - self.last_persist > 600:
             self.db.kv_set("anomaly.baselines", json.dumps(self.anomaly.dump()))
@@ -322,6 +320,8 @@ class Sentinel(threading.Thread):
                 ip = match_auth_failure(rule, e["msg"])
                 if ip:
                     self.auth_failure(rule["name"], ip, e["msg"])
+                elif rule["name"] == "postgres":
+                    self.postgres_line(str(e.get("pid") or ""), e["msg"])
                 return
 
     def handle_ssh(self, msg: str, ts: float | None = None) -> None:
@@ -352,6 +352,25 @@ class Sentinel(threading.Thread):
             self.auth.reset(f"{service}|{ip}")
             self._ban(ip, f"{service} brute force: {n:.0f} failed logins in {self.s.ssh_window}s")
 
+    def postgres_line(self, pid: str, msg: str) -> None:
+        """Attribute a PostgreSQL auth failure to the IP its backend process connected from."""
+        if not pid:
+            return
+        if PG_AUTH_FAILED.search(msg):  # first: a crafted user name must not pass as a connection line
+            with self.lock:
+                ip = self.pg_conns.pop(pid, (None, 0.0))[0]
+            if ip:
+                self.auth_failure("postgres", ip, msg)
+            return
+        m = PG_CONNECTION.search(msg)
+        if m:
+            ip = _valid_ip(m.group("ip"))
+            if ip:
+                with self.lock:
+                    if len(self.pg_conns) > 20000:  # bounded even if nothing is ever matched
+                        self.pg_conns.clear()
+                    self.pg_conns[pid] = (ip, time.time())
+
     def check_auth_files(self) -> None:
         for path, line in self.auth_files.read():
             for rule in AUTH_RULES:
@@ -359,6 +378,9 @@ class Sentinel(threading.Thread):
                     ip = match_auth_failure(rule, line)
                     if ip:
                         self.auth_failure(rule["name"], ip, line)
+                    elif rule["name"] == "postgres":
+                        m = PG_FILE_PID.search(line)
+                        self.postgres_line(m.group(1) if m else "", line)
 
     # ── metrics, connection floods, anomalies ─────────────────────────────
     def check_metrics(self) -> None:

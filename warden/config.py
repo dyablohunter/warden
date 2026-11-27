@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import urllib.parse
 from dataclasses import dataclass, field
@@ -49,10 +50,13 @@ def parse_env_file(text: str) -> dict[str, str]:
         if not sep:
             continue
         key, val = key.strip(), val.strip()
-        if val[:1] in ("\"", "'"):
-            # quoted value: take what is inside the quotes, ignore any trailing comment
-            end = val.find(val[0], 1)
-            val = val[1:end] if end != -1 else val[1:]
+        if len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+            val = val[1:-1]  # the whole value is quoted: quotes inside it are literal (p4ss"word)
+        elif val[:1] in ("\"", "'"):
+            # quoted, then a trailing comment: KEY="a b" # note
+            m = re.match(r"^([\"'])(.*)\1\s+#.*$", val)
+            if m:
+                val = m.group(2)
         else:
             cut = val.find(" #")
             if cut != -1:

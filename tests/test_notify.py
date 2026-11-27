@@ -92,8 +92,26 @@ class DigestRetryTests(unittest.TestCase):
         for i in range(notify.MAX_SEND_ATTEMPTS - 1):
             self.m.flush_digest()
             self.assertEqual(len(self.db.emails_queued()), 1, f"lost the alert on attempt {i + 1}")
+            self.db.kv_set("email.retry_after", "0")  # let the backoff elapse
         self.m.flush_digest()
         self.assertEqual(self.db.emails_queued(), [])  # given up, not retried for ever
+
+    def test_failed_digests_back_off(self):
+        """flush_digest runs every tick; without a backoff six attempts would take seconds."""
+        self.db.email_log("queued one", "high", "body", sent=False, error="queued")
+        calls = []
+        self.m.send_raw = lambda s, b: calls.append(1) or (_ for _ in ()).throw(OSError("smtp down"))
+        for _ in range(5):
+            self.m.flush_digest()
+        self.assertEqual(len(calls), 1, "retried without waiting")
+
+    def test_a_failed_direct_send_is_retried_by_the_digest(self):
+        self.m.send_raw = lambda s, b: (_ for _ in ()).throw(OSError("connection lost"))
+        self.assertIn("failed", self.m.notify("disk full", "body", "critical"))
+        self.assertEqual(len(self.db.emails_queued()), 1, "the alert was dropped instead of queued")
+        self.m.send_raw = lambda s, b: None
+        self.assertEqual(self.m.flush_digest(), "sent")
+        self.assertEqual(self.db.emails_queued(), [])
 
     def test_a_successful_digest_clears_the_queue(self):
         self.db.email_log("queued one", "high", "body", sent=False, error="queued")

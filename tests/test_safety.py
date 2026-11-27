@@ -149,6 +149,120 @@ class PathPolicyTests(unittest.TestCase):
         self.assertEqual(safety.validator_for("/etc/ssh/sshd_config.d/10-hardening.conf"), "sshd -t")
         self.assertIn("visudo", safety.validator_for("/etc/sudoers.d/admins"))
 
+    def test_write_file_cannot_reach_what_loads_into_warden(self):
+        for path in ("/run/systemd/system/warden.service.d/override.conf", "/etc/systemd/system/service.d/10-env.conf",
+                     "/etc/systemd/system.conf.d/env.conf", "/usr/local/lib/python3.14/dist-packages/zz.pth",
+                     "/etc/python3.14/sitecustomize.py", "/etc/ld.so.preload"):
+            with self.subTest(path=path):
+                self.assertIsNotNone(safety.write_denied(path))
+
+
+class ShellParsingTests(unittest.TestCase):
+    """The checks see the command as bash runs it, not as it was typed."""
+
+    def test_quoting_is_removed(self):
+        for typed, argv in [("cat /etc/sha\\dow", ["cat", "/etc/shadow"]), ('cat /etc/sha""dow', ["cat", "/etc/shadow"]),
+                            ("cat /etc/sha''dow", ["cat", "/etc/shadow"]), ("cat $'/etc/sha\\x64ow'", ["cat", "/etc/shadow"]),
+                            ("re''boot", ["reboot"]), ("echo 'a | b' \"c;d\"", ["echo", "a | b", "c;d"])]:
+            with self.subTest(typed=typed):
+                self.assertEqual(safety._parse(typed).cmds[0].words, argv)
+
+    def test_operators_and_redirections(self):
+        p = safety._parse("grep x /var/log/syslog 2>/dev/null | sort -u && echo done; cat < /etc/hosts")
+        self.assertEqual([c.words[0] for c in p.cmds], ["grep", "sort", "echo", "cat"])
+        self.assertEqual(p.cmds[0].redirs, [("2>", "/dev/null")])
+        self.assertEqual(p.cmds[3].redirs, [("<", "/etc/hosts")])
+        self.assertEqual([c.sep for c in p.cmds], [";", "|", "&&", ";"])
+
+    def test_expansions_are_flagged(self):
+        self.assertTrue(safety._parse("echo $HOME").dynamic)
+        self.assertTrue(safety._parse('echo "$(id)"').subs)
+        self.assertFalse(safety._parse("awk '{print $1}' /etc/passwd").dynamic)  # single-quoted: literal
+        self.assertIsNone(safety._parse("echo 'unterminated"))
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Every bypass and false positive found in review, pinned so none can come back."""
+
+    # pass read-only, i.e. would run unreviewed as a collector / trigger / test_trigger
+    RO_BYPASSES = [
+        "env \"-Ssh -c 'touch /tmp/pwned'\"", "timeout 5 env \"-Ssh -c id\"", "awk 'BEGIN{c=\"sh\"; print \"id\" | c}'",
+        "echo '* * * * * root touch /tmp/pwned' | sort -o /etc/cron.d/pwn", "sort -o /etc/passwd /dev/null",
+        "uniq /dev/null /etc/passwd", "xxd /dev/null /etc/passwd", "sed --in-pl=.b s/a/b/ /etc/ssh/sshd_config",
+        "printf 'openssh-server\\n' | xargs dpkg --purge", "echo /tmp/x.deb | xargs dpkg -i",
+        "resolvectl dns eth0 203.0.113.53", "hostnamectl hostname pwned", "unattended-upgrade", "faillock --reset",
+        "mokutil --disable-validation", "ufw app update --add-new OpenSSH", "journalctl --rot",
+        "cat /etc/sha\\dow", 'cat /etc/sha""dow', "cat /etc/sha''dow", "cat $'/etc/sha\\x64ow'", "getent shadow",
+        "cat ~/../etc/warden/*", "cat ~root/../etc/warden/*", "cat /proc/1/root/etc/warden/*",
+        "cat /proc/self/cwd/../../etc/warden/*", "env --chdir=/etc/warden cat ./*", "env -C/etc/warden cat ./*",
+        "grep -d recurse . /etc", "grep --directories=recurse . /etc", "grep -r BEGIN /etc/ssh", "grep -rh . /home",
+        "curl -s file:///etc/warden/warden%2eenv", "printf '/etc/shadow\\0' | sort --files0-from=-",
+        "od -An -c -j 1000 -N 4000000 /proc/4242/mem", "cat /proc/4242/task/4242/environ", "systemd-analyze cat-config shadow",
+        "cat /etc/letsencrypt/keys/0000_key-certbot.pem", "cat /etc/mysql/debian.cnf", "docker compose config",
+        "docker inspect web", "cat < /etc/warden/warden.env", "xargs -a /proc/1/root/etc/shadow echo",
+        "curl -s http://169.254.169.254/latest/meta-data/iam/security-credentials/", "ps eww",
+        "find /etc/warden -type f | xargs cat", "find /etc/warden -type f | xargs -i cat {}",
+    ]
+    # refused by the full-mode guardrail too
+    CC_BLOCKED = [
+        "cat /etc/sha\\dow", "getent shadow", "cat ~/../etc/warden/*", "env --chdir=/etc cat shadow", "cd /etc; cat shadow",
+        "ln -s /etc /tmp/e; cat /tmp/e/shadow", "cat < /etc/warden/warden.env",
+        "find /etc/warden -type f | xargs -i cat {}", "find /etc/warden -type f | xargs --replace cat {}",
+        "find /etc/warden -type f -exec env cat {} +", "find /etc/warden -type f | xargs timeout 5 cat",
+        'echo LLM_PROVIDER=custom >> /etc/war""den/warden.env', "cp /tmp/x /opt/warden/warden/safety.py",
+        "tee /opt/warden/warden/safety.py < /tmp/x", "sed -i s/a/b/ /opt/warden/warden/safety.py",
+        "mkdir -p /etc/systemd/system/warden.service.d && cp /tmp/o.conf /etc/systemd/system/warden.service.d/o.conf",
+        "systemctl condrestart warden", "systemctl restart 'warden*'", "service warden restart", 'pkill -f "m warden"',
+        "systemctl stop 'ssh*'", "kill -9 -1", "nft 'delete table inet warden'", "echo 'flush table inet warden' | nft -f -",
+        "re''boot", "\\reboot", "/sbin/re\\boot", "systemd-run --on-active=5 /sbin/reboot", "echo b | tee /proc/sysrq-trigger",
+        "busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Reboot b false",
+        "echo reboot | at now", "rm -rf /[u]sr", "rm -rf /us\\r", "rm -rf /usr/lib", "find / -mindepth 1 -delete",
+        "find /etc -delete", "echo x > /etc/ld.so.preload", "cp /tmp/s.py /usr/lib/python3.14/sitecustomize.py",
+    ]
+    # legitimate work that an earlier version refused
+    CC_ALLOWED = [
+        "find /var/log -name \"*.log\" -mtime +7 -exec gzip {} \\;", "find /home -name \"*.php\" -mtime -1 | xargs grep -l eval",
+        "find /var/log -type f -size +100M -exec cp /dev/null {} \\;", "find /srv -name '*.conf' -print0 | xargs -0 sed -i s/a/b/",
+        "kill -s 1 2345", "ls -l /etc/shadow; echo $HOME", "rm -rf $HOME/.cache", 'grep -rl "listen 80" /etc', "ls env -S",
+        "systemctl status emergency.target", "systemctl restart ssh", "journalctl --vacuum-time=7d", "pkill -HUP nginx",
+        "cat /opt/warden/warden/safety.py", "find /var/log -name '*.gz' -mtime +30 -delete", "kill -HUP 1234",
+    ]
+    RO_ALLOWED = ["dpkg-query -W --showformat='${Status}' nginx", "dpkg-query -W -f='${Package} ${Version}\\n' x",
+                  "ip -br addr", "ps -eo pid,user,pmem,rss,comm --sort=-rss"]
+
+    def test_read_only_bypasses_are_closed(self):
+        for c in self.RO_BYPASSES:
+            with self.subTest(c=c):
+                self.assertFalse(safety.safe_unattended(c).allowed, c)
+
+    def test_full_mode_guardrail(self):
+        for c in self.CC_BLOCKED:
+            with self.subTest(c=c):
+                self.assertFalse(safety.check_command(c).allowed, c)
+
+    def test_no_false_positives(self):
+        for c in self.CC_ALLOWED:
+            with self.subTest(c=c):
+                v = safety.check_command(c)
+                self.assertTrue(v.allowed, (c, v.reason))
+        for c in self.RO_ALLOWED:
+            with self.subTest(c=c):
+                v = safety.is_read_only(c)
+                self.assertTrue(v.allowed, (c, v.reason))
+
+    def test_protected_addresses_cannot_be_blocked_by_range(self):
+        import ipaddress
+
+        def prot(t):
+            return ipaddress.ip_address("203.0.113.4") in ipaddress.ip_network(t, strict=False)
+
+        for c in ["iptables -I INPUT -s 203.0.113.0/24 -j DROP", "ufw insert 1 deny from 203.0.113.0/24",
+                  "nft add element inet warden ban4 { 203.0.113.1-203.0.113.9 }",
+                  "iptables -I INPUT -m iprange --src-range 203.0.113.1-203.0.113.9 -j DROP"]:
+            with self.subTest(c=c):
+                self.assertFalse(safety.check_command(c, protected=prot).allowed, c)
+        self.assertTrue(safety.check_command("ufw deny from 198.51.100.0/24", protected=prot).allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -218,6 +219,12 @@ class BanManager:
                                                                    getattr(settings, "cloudflare_zone_id", ""))
         self._own: set[str] = set()
         self._own_ts = 0.0
+        # Bans arrive from the sentinel thread, the journal thread and the agent at once. A per-IP
+        # lock makes "read the offence count, ban, record it" atomic for one address, so two
+        # simultaneous bans can't both escalate from the same count, while different addresses
+        # still go through in parallel (an edge ban can wait on Cloudflare for up to 15s).
+        self._ip_locks: dict[str, threading.Lock] = {}
+        self._ip_locks_guard = threading.Lock()
         self._allow_nets = []
         for e in settings.allowlist:
             try:
@@ -239,7 +246,9 @@ class BanManager:
         addr = net.network_address
         if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_link_local:
             return "loopback/link-local/special address"
-        proxy = self.proxies.match(str(addr))
+        # a whole network is protected if ANY trusted proxy range overlaps it, not just its first address
+        proxy = self.proxies.match(str(addr)) or next(
+            (name for name, pnet in self.proxies.nets if pnet.version == net.version and net.overlaps(pnet)), None)
         if proxy:
             return f"{proxy} proxy address: banning it would cut off legitimate visitors; ban the real client IP (edge=true)"
         for a in self._allow_nets:
@@ -257,12 +266,22 @@ class BanManager:
     def is_protected(self, ip: str) -> bool:
         return self.protected_reason(ip) is not None
 
+    def _lock_for(self, canon: str) -> threading.Lock:
+        with self._ip_locks_guard:
+            if len(self._ip_locks) > 4096:  # bounded: forget addresses nobody is banning right now
+                self._ip_locks = {k: v for k, v in self._ip_locks.items() if v.locked()}
+            return self._ip_locks.setdefault(canon, threading.Lock())
+
     def ban(self, target: str, reason: str, source: str, minutes: int | None = None, severity: str = "medium", edge: bool = False) -> tuple[bool, str]:
         """Ban in nftables; with edge=True also at the Cloudflare edge (needed for traffic that arrives via Cloudflare)."""
         try:
             canon, _ = normalize_target(target)
         except ValueError as exc:
             return False, str(exc)
+        with self._lock_for(canon):
+            return self._ban(canon, reason, source, minutes, severity, edge)
+
+    def _ban(self, canon: str, reason: str, source: str, minutes: int | None, severity: str, edge: bool) -> tuple[bool, str]:
         why = self.protected_reason(canon)
         if why:
             self.db.add_event(source, "ban_refused", "low", f"refused to ban {canon}: {why}. Reason given: {reason}", ip=canon)
@@ -310,6 +329,10 @@ class BanManager:
             canon, _ = normalize_target(target)
         except ValueError as exc:
             return False, str(exc)
+        with self._lock_for(canon):
+            return self._unban(canon, reason, source)
+
+    def _unban(self, canon: str, reason: str, source: str) -> tuple[bool, str]:
         ok, err = self.fw.unban(canon)
         prev = self.db.ban_get(canon)
         edge_note = ""

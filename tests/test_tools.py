@@ -42,6 +42,18 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(len(backups), 2, backups)
         self.assertIn("original\n", [p.read_text() for p in backups])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_a_new_file_is_readable_by_its_service(self):
+        """mkstemp creates 0600; a new conf.d file must get the usual 0644 (with umask 022)."""
+        old = os.umask(0o022)
+        try:
+            tools._UMASK = 0o022
+            target = self.tmp / "new.conf"
+            tools._write(self.ctx, str(target), "x\n", "r")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        finally:
+            os.umask(old)
+
     def test_rejects_a_bad_mode(self):
         out = tools._write(self.ctx, str(self.tmp / "x"), "y", "r", mode="not-octal")
         self.assertIn("ERROR", out)

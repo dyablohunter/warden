@@ -57,12 +57,10 @@ class ParserTests(unittest.TestCase):
         cases = [
             ("mysql", f"Access denied for user 'x'@'{fake}'@'{real}' (using password: YES)", real),
             ("imap", f"auth failed, 1 attempts: user=<rip={fake}>, method=PLAIN, rip={real}, lip=10.0.0.1", real),
-            # the client IP comes from log_line_prefix, ahead of the message; without it, no ban
-            ("postgres", f'2026-01-01 [1] [{real}] FATAL:  password authentication failed for user "x {fake}"', real),
-            ("postgres", f'2026-01-01 [1] FATAL:  password authentication failed for user "x from {fake}"', None),
-            # log_line_prefix '%m [%p] %q%u@%d %h ': the user name sits in the prefix too, ahead
-            # of the host, so the LAST candidate is the real client
-            ("postgres", f'2026-01-01 [1] {fake}@mydb {real} FATAL:  password authentication failed for user "x"', real),
+            # a Postgres auth-failure line carries no IP we can trust, wherever it sits
+            ("postgres", f'2026-01-01 [1] [{real}] FATAL:  password authentication failed for user "x {fake}"', None),
+            ("postgres", f'2026-01-01 [1] {fake}@mydb {real} FATAL:  password authentication failed for user "x"', None),
+            ("postgres", f'2026-01-01 [1] {real} bob@{fake} FATAL:  password authentication failed for user "bob"', None),
         ]
         for name, line, want in cases:
             with self.subTest(line=line):
@@ -72,7 +70,8 @@ class ParserTests(unittest.TestCase):
         rules = {r["name"]: r for r in AUTH_RULES}
         cases = [
             ("postgres", '2026-10-22 10:00:00 UTC [123] FATAL:  no pg_hba.conf entry for host "45.1.2.3", user "x", database "y"', "45.1.2.3"),
-            ("postgres", "2026-10-22 10:00:00 UTC [123] 45.1.2.4(5555) app@db FATAL:  password authentication failed for user \"app\"", "45.1.2.4"),
+            # no line-local IP is trusted for this message any more: see test_postgres_by_process
+            ("postgres", "2026-10-22 10:00:00 UTC [123] 45.1.2.4(5555) app@db FATAL:  password authentication failed for user \"app\"", None),
             ("mysql", "2026-10-22T10:00:00Z 8 [Note] [MY-010926] Access denied for user 'root'@'45.1.2.5' (using password: YES)", "45.1.2.5"),
             ("smtp", "warning: unknown[45.1.2.6]: SASL LOGIN authentication failed: UGFzc3dvcmQ6", "45.1.2.6"),
             ("imap", "imap-login: Disconnected: Connection closed (auth failed, 3 attempts in 6 secs): user=<a>, method=PLAIN, rip=45.1.2.7, lip=10.0.0.1", "45.1.2.7"),
@@ -117,6 +116,37 @@ class SentinelTests(unittest.TestCase):
 
     def _kinds(self, notable_only=False):
         return [e["kind"] for e in self.db.pending_events() if not notable_only or e["severity"] != "info"]
+
+    def test_postgres_by_process(self):
+        """With log_connections=on, a failure is pinned on the address its backend connected from,
+        never on an IP that appears in the (client-controlled) text of the failure line."""
+        real, fake = "203.0.113.7", "198.51.100.9"
+        for n in range(5):  # five connections, each its own backend process
+            pid = str(4000 + n)
+            self.sent.on_journal({"ident": "postgres", "pid": pid, "ts": time.time(),
+                                  "msg": f"2026-11-27 10:00:00 UTC [{pid}] [unknown]@[unknown] LOG:  connection received: host={real} port=5555"})
+            self.sent.on_journal({"ident": "postgres", "pid": pid, "ts": time.time(),
+                                  "msg": f'2026-11-27 10:00:00 UTC [{pid}] {fake}@{fake} {fake} FATAL:  password authentication failed for user "{fake}"'})
+        self.assertIn(real, self.fw.banned)
+        self.assertNotIn(fake, self.fw.banned)
+
+    def test_postgres_user_name_cannot_pose_as_a_connection_line(self):
+        fake = "198.51.100.9"
+        for n in range(6):
+            pid = str(5000 + n)
+            self.sent.on_journal({"ident": "postgres", "pid": pid, "ts": time.time(),
+                                  "msg": f'FATAL:  password authentication failed for user "x LOG:  connection received: host={fake} port=1"'})
+            self.sent.on_journal({"ident": "postgres", "pid": pid, "ts": time.time(),
+                                  "msg": f'FATAL:  password authentication failed for user "x LOG:  connection received: host={fake} port=1"'})
+        self.assertNotIn(fake, self.fw.banned)
+
+    def test_postgres_log_file_uses_the_prefix_pid(self):
+        real = "203.0.113.8"
+        for n in range(5):
+            pid = str(6000 + n)
+            self.sent.postgres_line(pid, f"2026-11-27 10:00:00 UTC [{pid}] [unknown]@[unknown] LOG:  connection received: host={real} port=1")
+            self.sent.postgres_line(pid, f'2026-11-27 10:00:00 UTC [{pid}] app@db FATAL:  password authentication failed for user "app"')
+        self.assertIn(real, self.fw.banned)
 
     def test_bruteforce_banned_quietly(self):
         for _ in range(5):

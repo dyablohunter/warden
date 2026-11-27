@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -76,22 +77,43 @@ def _real(path: str) -> str:
         return path
 
 
+def _opened_path(fd: int) -> str | None:
+    """The real path behind an open descriptor (Linux), or None where /proc is unavailable."""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
 def t_read_file(ctx: ToolContext, path: str, tail_lines: int = 0, grep: str = "", max_bytes: int = 20000) -> str:
     # check the name the agent gave *and* what it resolves to: a symlink must not reach a secret
     if any(safety.is_secret_path(c) for c in (path, _real(path))):
         return "BLOCKED: secret file (credentials/keys are never sent to the LLM)"
     p = Path(path)
-    if not p.is_file():
-        return f"ERROR: {path} is not a regular file" + (" (it is a directory; use run_command ls)" if p.is_dir() else "")
+    if p.is_dir():
+        return f"ERROR: {path} is not a regular file (it is a directory; use run_command ls)"
     max_bytes = max(1000, min(int(max_bytes or 20000), 100000))
     try:
-        size = p.stat().st_size
-        with open(p, "rb") as fh:
+        # O_NONBLOCK: a FIFO must not hang the agent at open()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        return f"ERROR: {exc}"
+    with os.fdopen(fd, "rb") as fh:
+        # Check what was actually opened, not what the name pointed at a moment ago: a symlink
+        # swapped in between the check above and open() must not turn this into a secret read.
+        opened = _opened_path(fh.fileno())
+        if opened and safety.is_secret_path(opened):
+            return "BLOCKED: secret file (credentials/keys are never sent to the LLM)"
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return f"ERROR: {path} is not a regular file"
+        size = st.st_size
+        try:
             if tail_lines or size > max_bytes * 4:
                 fh.seek(max(0, size - max_bytes * 4))
             data = fh.read(max_bytes * 4)
-    except OSError as exc:
-        return f"ERROR: {exc}"
+        except OSError as exc:
+            return f"ERROR: {exc}"
     if b"\x00" in data[:4096]:
         return f"{path}: binary file ({size} bytes)"
     text = data.decode("utf-8", "replace")
@@ -106,6 +128,15 @@ def t_read_file(ctx: ToolContext, path: str, tail_lines: int = 0, grep: str = ""
         lines = lines[-int(tail_lines):]
     out = "\n".join(lines)
     return f"{path} ({size} bytes{', showing tail' if size > max_bytes * 4 else ''}):\n" + util.truncate(out, max_bytes)
+
+
+def _read_umask() -> int:
+    mask = os.umask(0o022)  # the only portable way to read it is to set it; put it straight back
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _read_umask()  # read once at import, before any worker threads exist
 
 
 def _fchown(fd: int, uid: int, gid: int) -> None:
@@ -183,6 +214,10 @@ def _write(ctx: ToolContext, path: str, content: str, reason: str, mode: str | N
             if st is not None:
                 _fchown(fd, st.st_uid, st.st_gid)
                 _fchmod(fd, st.st_mode & 0o7777)
+            else:
+                # mkstemp creates 0600; a new file should get what a plain create would have
+                # (0666 & ~umask, normally 0644), or a new conf.d file is unreadable to its service
+                _fchmod(fd, 0o666 & ~_UMASK)
             if mode_bits is not None:
                 _fchmod(fd, mode_bits)
             elif re.match(r"^/etc/sudoers(\.d/|$)", str(p)):

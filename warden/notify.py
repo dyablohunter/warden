@@ -51,7 +51,9 @@ class Mailer:
         if not force and sent_last_hour >= cap:
             self.db.email_log(subject, severity, full, sent=False, error="queued")
             return "throttled: queued for the next digest"
-        return self._send_logged(subject, severity, full)
+        # a failed direct send is queued (attempt 1), so the digest retries it rather than the
+        # alert being recorded as failed and forgotten
+        return self._send_logged(subject, severity, full, requeue=True)
 
     def flush_digest(self) -> str | None:
         queued = self.db.emails_queued()
@@ -59,13 +61,21 @@ class Mailer:
             return None
         if self.db.emails_sent_since(time.time() - 3600) >= self.s.email_max_per_hour:
             return None
+        # Back off between failed digests: flush_digest runs on every main-loop tick, and six
+        # attempts a few seconds apart would give up on an outage almost at once.
+        if time.time() < float(self.db.kv_get("email.retry_after") or 0):
+            return None
         top = max(queued, key=lambda e: severity_rank(e["severity"]))["severity"]
         subject = _subject(f"[warden][{self.s.hostname}][{top.upper()}] digest of {len(queued)} queued reports")
         body = "\n\n".join(f"===== {e['subject']} ({time.strftime('%Y-%m-%d %H:%M', time.localtime(e['ts']))}) =====\n{e['body']}" for e in queued)
         status = self._send_logged(subject, top, body[:200000])
         if status == "sent":
             self.db.emails_mark([e["id"] for e in queued], "sent in digest")
+            self.db.kv_set("email.retry_after", "0")
         else:
+            worst = max(_attempts(e) for e in queued)
+            # 5, 10, 20, 40, 80 min: MAX_SEND_ATTEMPTS spans about 2.5 hours of SMTP outage
+            self.db.kv_set("email.retry_after", str(time.time() + 300 * 2 ** min(worst, 5)))
             # Keep them queued so the next digest retries: an SMTP outage must not silently
             # swallow alerts. Give up only after MAX_SEND_ATTEMPTS so the queue cannot grow for ever.
             for e in queued:
@@ -86,15 +96,16 @@ class Mailer:
             f"CLI: warden status | warden incidents | journalctl -u warden\n"
         )
 
-    def _send_logged(self, subject: str, severity: str, body: str) -> str:
+    def _send_logged(self, subject: str, severity: str, body: str, requeue: bool = False) -> str:
         try:
             self.send_raw(subject, body)
             self.db.email_log(subject, severity, body, sent=True)
             log.info("email sent: %s", subject)
             return "sent"
         except Exception as exc:  # noqa: BLE001 — never crash the daemon over SMTP
-            self.db.email_log(subject, severity, body, sent=False, error=str(exc)[:500])
-            log.error("email failed: %s", exc)
+            error = f"queued (attempt 1): {exc}" if requeue else str(exc)
+            self.db.email_log(subject, severity, body, sent=False, error=error[:500])
+            log.error("email failed%s: %s", " (queued for retry)" if requeue else "", exc)
             return f"email failed: {exc}"
 
     def send_raw(self, subject: str, body: str) -> None:

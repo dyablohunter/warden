@@ -235,6 +235,43 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertIs(stub.sentinel, created[0])
 
+    def test_concurrent_bans_of_one_ip_escalate_once_each(self):
+        """Sentinel, journal and agent can ban the same address at the same moment. Without a
+        per-IP lock both read the same offence count and both report offence #1."""
+        import threading
+
+        slow = FakeFirewall()
+        real_ban = slow.ban
+
+        def ban(target, seconds):
+            time.sleep(0.05)  # widen the window between reading the count and recording the ban
+            return real_ban(target, seconds)
+
+        slow.ban = ban
+        bans = BanManager(self.s, self.db, slow, edge=self.edge)
+        bans._own_ts = time.time() + 9999
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(bans.ban("45.155.205.70", "x", "test")[1])) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        offences = sorted(m.split("offence #")[1].rstrip(")") for m in out)
+        self.assertEqual(offences, ["1", "2"], out)
+
+    def test_a_range_overlapping_cloudflare_is_refused(self):
+        """Only the network's first address used to be checked against the proxy ranges."""
+        ok, msg = self.bans.ban("173.245.0.0/16", "overlaps 173.245.48.0/20", "test")  # inside the size limit
+        self.assertFalse(ok)
+        self.assertIn("cloudflare", msg)
+
+    def test_malformed_account_id_does_not_hide_a_valid_zone_id(self):
+        from warden.proxies import CloudflareEdge
+
+        self.assertEqual(CloudflareEdge("tok", "bad/../id", "abc123").scope, "zones/abc123")
+        self.assertEqual(CloudflareEdge("tok", "acc1", "zone1").scope, "accounts/acc1")
+        self.assertFalse(CloudflareEdge("tok", "bad id", "").enabled)
+
     def test_parse_ranges(self):
         from warden.proxies import parse_ranges, too_broad
 
